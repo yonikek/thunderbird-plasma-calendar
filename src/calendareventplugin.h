@@ -4,7 +4,9 @@
 #include <CalendarEvents/CalendarEventsPlugin>
 #include "cachefingerprinttracker.h"
 
+#include <QDate>
 #include <QElapsedTimer>
+#include <QMultiHash>
 #include <QSet>
 #include <QString>
 #include <QTimer>
@@ -26,13 +28,53 @@ private Q_SLOTS:
     void onCachePoll();
 
 private:
-    void publishCurrentRange();
+    // Measures time spent inside each synchronous Qt signal emission. This
+    // includes work performed by direct-connected receivers (not work queued
+    // for later delivery).
+    struct SignalEmissionTimings
+    {
+        quint64 eventRemovedCount = 0;
+        qint64 eventRemovedTotalNs = 0;
+        qint64 eventRemovedMaxNs = 0;
+        quint64 eventRemovedMaxIndex = 0;
+
+        quint64 eventModifiedCount = 0;
+        quint64 eventModifiedStartedCount = 0;
+        qint64 eventModifiedTotalNs = 0;
+        qint64 eventModifiedMaxNs = 0;
+        quint64 eventModifiedMaxIndex = 0;
+
+        quint64 dataReadyCalls = 0;
+        quint64 dataReadyStartedCalls = 0;
+        quint64 dataReadyEvents = 0;
+        qint64 dataReadyTotalNs = 0;
+        qint64 dataReadyMaxNs = 0;
+        quint64 dataReadyMaxCallIndex = 0;
+    };
+
+    void publishCurrentRange(const QString &source);
     void applyCalendarSelectionChanges();
     void reconcileFromSnapshot(const QString &reason);
     bool isCalendarSelected(const QString &calendarId) const;
+    void emitEventRemoved(const QString &uid, const QString &source,
+                          quint64 &operationCount, SignalEmissionTimings &timings,
+                          quint64 expectedCount = 0);
+    void emitEventModified(const CalendarEvents::EventData &event,
+                           SignalEmissionTimings &timings);
+    void emitDataReady(const QMultiHash<QDate, CalendarEvents::EventData> &events,
+                       SignalEmissionTimings &timings);
+    void logSignalEmissionTimings(const QString &source,
+                                  const SignalEmissionTimings &timings) const;
 
     QDate m_startDate;
     QDate m_endDate;
+    QElapsedTimer m_dateRangeRequestClock;
+    QDate m_lastRequestedStartDate;
+    QDate m_lastRequestedEndDate;
+    qint64 m_lastDateRangeRequestElapsedMs = -1;
+    quint64 m_dateRangeRequestCount = 0;
+    quint64 m_consecutiveRepeatedDateRangeRequests = 0;
+    bool m_hasPreviousDateRangeRequest = false;
     QSet<QString> m_selectedCalendarIds;
     QSet<QString> m_staleCalendarIds;
     // Keep only the UIDs currently published to Plasma, not a second copy of
@@ -50,4 +92,7 @@ private:
     QString m_pendingPreviousRevision;
     QSet<int> m_receivedDeltaBatches;
     int m_pendingBatchCount = 0;
+    quint64 m_pendingRevisionEventRemovedSignals = 0;
+    quint64 m_pendingRevisionEventModifiedSignals = 0;
+    quint64 m_pendingRevisionDataReadyEvents = 0;
 };

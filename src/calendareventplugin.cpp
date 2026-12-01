@@ -2,6 +2,7 @@
 #include "calendareventplugin.h"
 #include "calendarvisibility.h"
 #include "calendartimeutils.h"
+#include "plasmalogging.h"
 #include "revisionutils.h"
 
 #include <KConfigGroup>
@@ -28,6 +29,9 @@
 
 #include <algorithm>
 #include <utility>
+
+// Debug and info output is disabled unless enabled through the logging rules.
+Q_LOGGING_CATEGORY(TBCalPlasma, "org.kde.thunderbirdcalendar", QtWarningMsg)
 
 namespace
 {
@@ -468,7 +472,7 @@ QJsonObject readSnapshot(QString *error = nullptr)
         if (error) {
             *error = journalError;
         }
-        qWarning() << "Thunderbird Calendar [Plasma]: refusing to use a snapshot with an invalid event journal:" << journalError;
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: refusing to use a snapshot with an invalid event journal:" << journalError;
         return {};
     }
     return snapshot;
@@ -534,6 +538,7 @@ ThunderbirdCalendarEventsPlugin::ThunderbirdCalendarEventsPlugin(QObject *parent
                 QStringLiteral("ConfigurationChanged"), this, SLOT(onConfigurationChanged()));
 
     m_cacheRetryClock.start();
+    m_dateRangeRequestClock.start();
 
     // D-Bus signals are normally immediate, but a plugin can be starting,
     // reloading or briefly disconnected when a delta is emitted. Poll only
@@ -542,15 +547,47 @@ ThunderbirdCalendarEventsPlugin::ThunderbirdCalendarEventsPlugin(QObject *parent
     m_cachePollTimer.setInterval(2000);
     connect(&m_cachePollTimer, &QTimer::timeout, this, &ThunderbirdCalendarEventsPlugin::onCachePoll);
     m_cachePollTimer.start();
-    qInfo() << "Thunderbird Calendar [Plasma]: provider initialised; cache polling interval"
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: provider initialised; cache polling interval"
             << m_cachePollTimer.interval() << "ms";
 }
 
 void ThunderbirdCalendarEventsPlugin::loadEventsForDateRange(const QDate &startDate, const QDate &endDate)
 {
+    const quint64 requestNumber = ++m_dateRangeRequestCount;
+    const qint64 nowElapsedMs = m_dateRangeRequestClock.elapsed();
+    const qint64 msSincePreviousRequest = m_hasPreviousDateRangeRequest
+        ? nowElapsedMs - m_lastDateRangeRequestElapsedMs
+        : -1;
+    const bool sameRangeAsPrevious = m_hasPreviousDateRangeRequest
+        && startDate == m_lastRequestedStartDate
+        && endDate == m_lastRequestedEndDate;
+
+    if (sameRangeAsPrevious) {
+        ++m_consecutiveRepeatedDateRangeRequests;
+    } else {
+        m_consecutiveRepeatedDateRangeRequests = 0;
+    }
+
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range request"
+            << requestNumber
+            << "start" << startDate
+            << "end" << endDate
+            << "has previous request" << m_hasPreviousDateRangeRequest
+            << "previous start" << m_lastRequestedStartDate
+            << "previous end" << m_lastRequestedEndDate
+            << "same range as previous" << sameRangeAsPrevious
+            << "consecutive repeated-range requests" << m_consecutiveRepeatedDateRangeRequests
+            << "ms since previous request" << msSincePreviousRequest
+            << "previous loaded revision" << m_loadedRevision
+            << "previous published events" << m_publishedEventUids.size();
+
+    m_lastRequestedStartDate = startDate;
+    m_lastRequestedEndDate = endDate;
+    m_lastDateRangeRequestElapsedMs = nowElapsedMs;
+    m_hasPreviousDateRangeRequest = true;
     m_startDate = startDate;
     m_endDate = endDate;
-    publishCurrentRange();
+    publishCurrentRange(QStringLiteral("date-range request #%1").arg(requestNumber));
 }
 
 bool ThunderbirdCalendarEventsPlugin::isCalendarSelected(const QString &calendarId) const
@@ -559,17 +596,140 @@ bool ThunderbirdCalendarEventsPlugin::isCalendarSelected(const QString &calendar
     return selected && (m_showStaleEvents || !m_staleCalendarIds.contains(calendarId));
 }
 
+void ThunderbirdCalendarEventsPlugin::emitEventRemoved(const QString &uid, const QString &source,
+                                                        quint64 &operationCount,
+                                                        SignalEmissionTimings &timings,
+                                                        quint64 expectedCount)
+{
+    ++operationCount;
+
+    // Log before emitting: the receiving Plasma slot may be the code that is
+    // slow or stuck. Progress messages therefore remain useful even if a
+    // large removal batch never reaches its completion summary.
+    if (operationCount == 1 || operationCount % 50 == 0
+        || (expectedCount > 0 && operationCount == expectedCount)) {
+        if (expectedCount > 0) {
+            qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: emitting eventRemoved" << operationCount
+                    << "of" << expectedCount << "from" << source;
+        } else {
+            qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: emitted eventRemoved progress" << operationCount
+                    << "from" << source;
+        }
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    Q_EMIT eventRemoved(uid);
+    const qint64 elapsedNs = timer.nsecsElapsed();
+
+    // Emit one timing record per removal. Keep this after the emission so the
+    // measured interval contains only synchronous signal delivery, not the
+    // diagnostic logging itself. If a receiver never returns, the most recent
+    // pre-emission progress message above remains available in the journal.
+    const double elapsedMs = static_cast<double>(elapsedNs) / 1000000.0;
+    if (expectedCount > 0) {
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: eventRemoved individual delivery"
+                << operationCount << "of" << expectedCount
+                << "duration ms" << elapsedMs
+                << "source" << source;
+    } else {
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: eventRemoved individual delivery"
+                << operationCount
+                << "duration ms" << elapsedMs
+                << "source" << source;
+    }
+
+    ++timings.eventRemovedCount;
+    timings.eventRemovedTotalNs += elapsedNs;
+    if (elapsedNs > timings.eventRemovedMaxNs) {
+        timings.eventRemovedMaxNs = elapsedNs;
+        timings.eventRemovedMaxIndex = operationCount;
+    }
+}
+
+void ThunderbirdCalendarEventsPlugin::emitEventModified(
+    const CalendarEvents::EventData &event, SignalEmissionTimings &timings)
+{
+    ++timings.eventModifiedStartedCount;
+    if (timings.eventModifiedStartedCount == 1 || timings.eventModifiedStartedCount % 50 == 0) {
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: emitting eventModified"
+                << timings.eventModifiedStartedCount;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    Q_EMIT eventModified(event);
+    const qint64 elapsedNs = timer.nsecsElapsed();
+    ++timings.eventModifiedCount;
+    timings.eventModifiedTotalNs += elapsedNs;
+    if (elapsedNs > timings.eventModifiedMaxNs) {
+        timings.eventModifiedMaxNs = elapsedNs;
+        timings.eventModifiedMaxIndex = timings.eventModifiedCount;
+    }
+}
+
+void ThunderbirdCalendarEventsPlugin::emitDataReady(
+    const QMultiHash<QDate, CalendarEvents::EventData> &events,
+    SignalEmissionTimings &timings)
+{
+    ++timings.dataReadyStartedCalls;
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: emitting dataReady call"
+            << timings.dataReadyStartedCalls << "with" << events.size() << "events";
+    QElapsedTimer timer;
+    timer.start();
+    Q_EMIT dataReady(events);
+    const qint64 elapsedNs = timer.nsecsElapsed();
+    ++timings.dataReadyCalls;
+    timings.dataReadyEvents += static_cast<quint64>(events.size());
+    timings.dataReadyTotalNs += elapsedNs;
+    if (elapsedNs > timings.dataReadyMaxNs) {
+        timings.dataReadyMaxNs = elapsedNs;
+        timings.dataReadyMaxCallIndex = timings.dataReadyCalls;
+    }
+}
+
+void ThunderbirdCalendarEventsPlugin::logSignalEmissionTimings(
+    const QString &source, const SignalEmissionTimings &timings) const
+{
+    constexpr double NanosecondsPerMillisecond = 1000000.0;
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: signal delivery timings for" << source
+            << "eventRemoved count" << timings.eventRemovedCount
+            << "total ms" << (static_cast<double>(timings.eventRemovedTotalNs) / NanosecondsPerMillisecond)
+            << "average ms" << (timings.eventRemovedCount
+                                    ? static_cast<double>(timings.eventRemovedTotalNs)
+                                        / NanosecondsPerMillisecond / timings.eventRemovedCount
+                                    : 0.0)
+            << "max ms" << (static_cast<double>(timings.eventRemovedMaxNs) / NanosecondsPerMillisecond)
+            << "max at removal" << timings.eventRemovedMaxIndex
+            << "eventModified count" << timings.eventModifiedCount
+            << "total ms" << (static_cast<double>(timings.eventModifiedTotalNs) / NanosecondsPerMillisecond)
+            << "average ms" << (timings.eventModifiedCount
+                                    ? static_cast<double>(timings.eventModifiedTotalNs)
+                                        / NanosecondsPerMillisecond / timings.eventModifiedCount
+                                    : 0.0)
+            << "max ms" << (static_cast<double>(timings.eventModifiedMaxNs) / NanosecondsPerMillisecond)
+            << "max at modification" << timings.eventModifiedMaxIndex
+            << "dataReady calls" << timings.dataReadyCalls
+            << "events" << timings.dataReadyEvents
+            << "total ms" << (static_cast<double>(timings.dataReadyTotalNs) / NanosecondsPerMillisecond)
+            << "average ms" << (timings.dataReadyCalls
+                                    ? static_cast<double>(timings.dataReadyTotalNs)
+                                        / NanosecondsPerMillisecond / timings.dataReadyCalls
+                                    : 0.0)
+            << "max ms" << (static_cast<double>(timings.dataReadyMaxNs) / NanosecondsPerMillisecond)
+            << "max at dataReady call" << timings.dataReadyMaxCallIndex;
+}
+
 void ThunderbirdCalendarEventsPlugin::onEventsChanged()
 {
     if (!m_startDate.isValid() || !m_endDate.isValid()) {
         return;
     }
     if (m_selectionInitialized && !m_loadedRevision.isEmpty()) {
-        qInfo() << "Thunderbird Calendar [Plasma]: received full-snapshot notification; loaded revision"
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: received full-snapshot notification; loaded revision"
                 << m_loadedRevision;
         reconcileFromSnapshot(QStringLiteral("full-snapshot notification"));
     } else {
-        publishCurrentRange();
+        publishCurrentRange(QStringLiteral("initial publication after full-snapshot notification"));
     }
 }
 
@@ -592,34 +752,71 @@ void ThunderbirdCalendarEventsPlugin::onConfigurationChanged()
     }
 }
 
-void ThunderbirdCalendarEventsPlugin::publishCurrentRange()
+void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
 {
+    constexpr double NanosecondsPerMillisecond = 1000000.0;
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+    QElapsedTimer stageTimer;
+    stageTimer.start();
+
     QString error;
     const QJsonObject snapshot = readSnapshot(&error);
+    const qint64 snapshotReadNs = stageTimer.nsecsElapsed();
     if (snapshot.isEmpty() && !error.isEmpty()) {
-        qWarning() << "Thunderbird Calendar [Plasma]: initial calendar snapshot is unavailable:" << error;
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication for" << source
+                   << "cannot read the calendar snapshot:" << error;
         // Keep the previous fingerprint. onCachePoll() must retry this failed
         // read even when the files do not change again.
         m_cacheFingerprintTracker.markFailed(cacheFingerprint(), m_cacheRetryClock.elapsed());
         return;
     }
+    stageTimer.start();
     const QJsonArray calendars = snapshot.value(QStringLiteral("calendars")).toArray();
     m_selectedCalendarIds = selectionFromConfig(calendars, &m_hasExplicitSelection);
     m_staleCalendarIds = staleCalendarIds(calendars);
     m_showStaleEvents = showStaleEventsFromConfig();
     m_selectionInitialized = true;
     m_loadedRevision = snapshot.isEmpty() ? QString() : revisionForSnapshot(snapshot);
+    const qint64 selectionAndRevisionNs = stageTimer.nsecsElapsed();
     m_pendingRevision.clear();
     m_pendingPreviousRevision.clear();
     m_receivedDeltaBatches.clear();
     m_pendingBatchCount = 0;
+    m_pendingRevisionEventRemovedSignals = 0;
+    m_pendingRevisionEventModifiedSignals = 0;
+    m_pendingRevisionDataReadyEvents = 0;
 
+    stageTimer.start();
     const auto events = eventsForCalendars(calendars, m_selectedCalendarIds, m_startDate, m_endDate,
                                            nullptr, m_showStaleEvents);
+    const qint64 eventSelectionAndConversionNs = stageTimer.nsecsElapsed();
+
+    stageTimer.start();
     m_publishedEventUids = eventUids(events);
+    const qint64 publishedUidIndexNs = stageTimer.nsecsElapsed();
     m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
-    Q_EMIT dataReady(events);
-    qInfo() << "Thunderbird Calendar [Plasma]: published date range" << m_startDate << "through" << m_endDate
+
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication preparation for" << source
+            << "snapshot read ms" << (static_cast<double>(snapshotReadNs) / NanosecondsPerMillisecond)
+            << "selection and revision setup ms" << (static_cast<double>(selectionAndRevisionNs) / NanosecondsPerMillisecond)
+            << "event filtering and conversion ms" << (static_cast<double>(eventSelectionAndConversionNs) / NanosecondsPerMillisecond)
+            << "published UID indexing ms" << (static_cast<double>(publishedUidIndexNs) / NanosecondsPerMillisecond)
+            << "events" << events.size()
+            << "revision" << m_loadedRevision;
+
+    SignalEmissionTimings signalTimings;
+    emitDataReady(events, signalTimings);
+    logSignalEmissionTimings(source, signalTimings);
+
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication completion for" << source
+            << "dataReady delivery ms" << (static_cast<double>(signalTimings.dataReadyTotalNs) / NanosecondsPerMillisecond)
+            << "total ms" << (static_cast<double>(totalTimer.nsecsElapsed()) / NanosecondsPerMillisecond)
+            << "events" << events.size()
+            << "revision" << m_loadedRevision;
+
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: published date range for" << source
+            << m_startDate << "through" << m_endDate
             << "calendars" << calendars.size() << "stale calendars" << m_staleCalendarIds.size()
             << "show stale" << m_showStaleEvents << "events" << events.size()
             << "revision" << m_loadedRevision;
@@ -633,7 +830,7 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
         // Do not discard the current selection/revision or cache fingerprint
         // when the cache is temporarily unavailable. The unchanged fingerprint
         // must be retried by the next poll rather than suppressing recovery.
-        qWarning() << "Thunderbird Calendar [Plasma]: cannot reconcile calendar selection; snapshot is unavailable:" << error;
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: cannot reconcile calendar selection; snapshot is unavailable:" << error;
         m_cacheFingerprintTracker.markFailed(cacheFingerprint(), m_cacheRetryClock.elapsed());
         return;
     }
@@ -649,9 +846,19 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
     QMultiHash<QDate, CalendarEvents::EventData> additions;
     QList<CalendarEvents::EventData> existingEvents;
 
+    quint64 expectedRemovalCount = 0;
     for (const QString &oldUid : std::as_const(m_publishedEventUids)) {
         if (!newUids.contains(oldUid)) {
-            Q_EMIT eventRemoved(oldUid);
+            ++expectedRemovalCount;
+        }
+    }
+    quint64 removalSignalCount = 0;
+    SignalEmissionTimings signalTimings;
+
+    for (const QString &oldUid : std::as_const(m_publishedEventUids)) {
+        if (!newUids.contains(oldUid)) {
+            emitEventRemoved(oldUid, QStringLiteral("calendar configuration change"),
+                             removalSignalCount, signalTimings, expectedRemovalCount);
         }
     }
     for (auto it = newEvents.cbegin(); it != newEvents.cend(); ++it) {
@@ -675,23 +882,31 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
     m_pendingPreviousRevision.clear();
     m_receivedDeltaBatches.clear();
     m_pendingBatchCount = 0;
+    m_pendingRevisionEventRemovedSignals = 0;
+    m_pendingRevisionEventModifiedSignals = 0;
+    m_pendingRevisionDataReadyEvents = 0;
     m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
 
-    qInfo() << "Thunderbird Calendar [Plasma]: applied calendar configuration; selected calendars"
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: applied calendar configuration; selected calendars"
             << m_selectedCalendarIds.size() << "stale calendars" << m_staleCalendarIds.size()
             << "show stale" << m_showStaleEvents << "visible events" << newUids.size();
 
     if (!additions.isEmpty()) {
-        Q_EMIT dataReady(additions);
+        emitDataReady(additions, signalTimings);
         for (auto it = additions.cbegin(); it != additions.cend(); ++it) {
-            Q_EMIT eventModified(it.value());
+            emitEventModified(it.value(), signalTimings);
         }
     }
     if (snapshotChanged) {
         for (const auto &event : std::as_const(existingEvents)) {
-            Q_EMIT eventModified(event);
+            emitEventModified(event, signalTimings);
         }
     }
+    logSignalEmissionTimings(QStringLiteral("calendar configuration change"), signalTimings);
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: calendar-configuration signal counts:"
+            << "eventRemoved" << signalTimings.eventRemovedCount
+            << "dataReady events" << signalTimings.dataReadyEvents
+            << "eventModified" << signalTimings.eventModifiedCount;
 }
 
 void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reason)
@@ -699,14 +914,14 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
     QString error;
     const QJsonObject snapshot = readSnapshot(&error);
     if (snapshot.isEmpty() || !snapshot.value(QStringLiteral("calendars")).isArray()) {
-        qWarning() << "Thunderbird Calendar [Plasma]: could not recover a missed event revision (" << reason << "): " << error;
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: could not recover a missed event revision (" << reason << "): " << error;
         m_cacheFingerprintTracker.markFailed(cacheFingerprint(), m_cacheRetryClock.elapsed());
         return;
     }
 
     const QString newRevision = revisionForSnapshot(snapshot);
     if (newRevision.isEmpty()) {
-        qWarning() << "Thunderbird Calendar [Plasma]: recovered snapshot has no content revision";
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: recovered snapshot has no content revision";
         m_cacheFingerprintTracker.markFailed(cacheFingerprint(), m_cacheRetryClock.elapsed());
         return;
     }
@@ -733,13 +948,24 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
     const QSet<QString> currentUids = eventUids(currentEvents);
     QMultiHash<QDate, CalendarEvents::EventData> additions;
     QList<CalendarEvents::EventData> updates;
+    const qsizetype previousPublishedEventCount = m_publishedEventUids.size();
+
+    quint64 expectedRemovalCount = 0;
+    for (const QString &oldUid : std::as_const(m_publishedEventUids)) {
+        if (!currentUids.contains(oldUid)) {
+            ++expectedRemovalCount;
+        }
+    }
+    quint64 removalSignalCount = 0;
+    SignalEmissionTimings signalTimings;
 
     // We retain only the UID index for the previously published view. Event
     // payloads are read from the authoritative snapshot/journal when recovery
     // is needed, avoiding a second full event collection in the plugin.
     for (const QString &oldUid : std::as_const(m_publishedEventUids)) {
         if (!currentUids.contains(oldUid)) {
-            Q_EMIT eventRemoved(oldUid);
+            emitEventRemoved(oldUid, QStringLiteral("snapshot reconciliation: ") + reason,
+                             removalSignalCount, signalTimings, expectedRemovalCount);
         }
     }
     for (auto it = currentEvents.cbegin(); it != currentEvents.cend(); ++it) {
@@ -761,23 +987,31 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
     m_pendingPreviousRevision.clear();
     m_receivedDeltaBatches.clear();
     m_pendingBatchCount = 0;
+    m_pendingRevisionEventRemovedSignals = 0;
+    m_pendingRevisionEventModifiedSignals = 0;
+    m_pendingRevisionDataReadyEvents = 0;
     m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
 
     if (!additions.isEmpty()) {
-        Q_EMIT dataReady(additions);
+        emitDataReady(additions, signalTimings);
         // dataReady inserts the item; eventModified then invalidates the
         // agenda cache for the event's actual date in Plasma's DaysModel.
         for (auto it = additions.cbegin(); it != additions.cend(); ++it) {
-            Q_EMIT eventModified(it.value());
+            emitEventModified(it.value(), signalTimings);
         }
     }
     for (const auto &event : std::as_const(updates)) {
-        Q_EMIT eventModified(event);
+        emitEventModified(event, signalTimings);
     }
-    qInfo() << "Thunderbird Calendar [Plasma]: reconciled missed updates from the recovery snapshot; reason"
+    logSignalEmissionTimings(QStringLiteral("snapshot reconciliation: ") + reason, signalTimings);
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: reconciled missed updates from the recovery snapshot; reason"
             << reason << "revision" << newRevision << "calendars" << calendars.size()
             << "stale calendars" << m_staleCalendarIds.size() << "show stale" << m_showStaleEvents
-            << "visible events" << currentUids.size();
+            << "previous visible events" << previousPublishedEventCount
+            << "visible events" << currentUids.size()
+            << "signal counts: eventRemoved" << signalTimings.eventRemovedCount
+            << "dataReady events" << signalTimings.dataReadyEvents
+            << "eventModified" << signalTimings.eventModifiedCount;
 }
 
 void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
@@ -803,7 +1037,7 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         || batchIndex < 0 || batchCount < 1 || batchIndex >= batchCount) {
         return;
     }
-    qInfo() << "Thunderbird Calendar [Plasma]: received event-delta batch" << batchIndex + 1 << "of" << batchCount
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: received event-delta batch" << batchIndex + 1 << "of" << batchCount
             << "deltas" << envelope.value(QStringLiteral("deltas")).toArray().size()
             << "from" << previousRevision << "to" << revision;
     // A range load can race with a D-Bus delta: if it read the already-updated
@@ -813,7 +1047,7 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
     }
     if (m_pendingRevision.isEmpty()) {
         if (previousRevision != m_loadedRevision) {
-            qWarning() << "Thunderbird Calendar [Plasma]: received an out-of-sequence event delta; reconciling from the durable journal. Expected base"
+            qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: received an out-of-sequence event delta; reconciling from the durable journal. Expected base"
                        << m_loadedRevision << "received" << previousRevision;
             reconcileFromSnapshot(QStringLiteral("D-Bus revision gap"));
             return;
@@ -822,9 +1056,12 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         m_pendingRevision = revision;
         m_pendingBatchCount = batchCount;
         m_receivedDeltaBatches.clear();
+        m_pendingRevisionEventRemovedSignals = 0;
+        m_pendingRevisionEventModifiedSignals = 0;
+        m_pendingRevisionDataReadyEvents = 0;
     } else if (m_pendingPreviousRevision != previousRevision
                || m_pendingRevision != revision || m_pendingBatchCount != batchCount) {
-        qWarning() << "Thunderbird Calendar [Plasma]: overlapping event-delta batch; reconciling from the durable journal";
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: overlapping event-delta batch; reconciling from the durable journal";
         reconcileFromSnapshot(QStringLiteral("overlapping D-Bus delta batches"));
         return;
     }
@@ -834,6 +1071,8 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
 
     const QJsonArray deltas = envelope.value(QStringLiteral("deltas")).toArray();
     QMultiHash<QDate, CalendarEvents::EventData> additions;
+    quint64 batchRemovalProgress = 0;
+    SignalEmissionTimings signalTimings;
 
     auto makeVisibleEvent = [this](const QJsonObject &source, CalendarEvents::EventData *event,
                                    QDate *startDay) {
@@ -862,7 +1101,7 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
                 if (m_publishedEventUids.contains(event.uid())) {
                     // Treat a repeated add as an upsert. This makes a replayed
                     // or duplicated D-Bus batch idempotent in Plasma's model.
-                    Q_EMIT eventModified(event);
+                    emitEventModified(event, signalTimings);
                 } else {
                     m_publishedEventUids.insert(event.uid());
                     additions.insert(startDay, event);
@@ -873,7 +1112,10 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
 
         if (operation == QStringLiteral("remove")) {
             if (selected && newVisible && m_publishedEventUids.remove(event.uid()) > 0) {
-                Q_EMIT eventRemoved(event.uid());
+                emitEventRemoved(event.uid(),
+                                 QStringLiteral("event-delta batch %1/%2")
+                                     .arg(batchIndex + 1).arg(batchCount),
+                                 batchRemovalProgress, signalTimings);
             }
             continue;
         }
@@ -895,16 +1137,19 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
                 // incarnation, then add the new one under its destination date.
                 if (previousWasPublished) {
                     m_publishedEventUids.remove(previousEvent.uid());
-                    Q_EMIT eventRemoved(previousEvent.uid());
+                    emitEventRemoved(previousEvent.uid(),
+                                     QStringLiteral("event-delta batch %1/%2")
+                                         .arg(batchIndex + 1).arg(batchCount),
+                                     batchRemovalProgress, signalTimings);
                 }
                 if (m_publishedEventUids.contains(event.uid())) {
-                    Q_EMIT eventModified(event);
+                    emitEventModified(event, signalTimings);
                 } else {
                     m_publishedEventUids.insert(event.uid());
                     additions.insert(startDay, event);
                 }
             } else if (previousWasPublished) {
-                Q_EMIT eventModified(event);
+                emitEventModified(event, signalTimings);
             } else {
                 m_publishedEventUids.insert(event.uid());
                 additions.insert(startDay, event);
@@ -912,11 +1157,14 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         } else if (previousVisible) {
             if (previousWasPublished) {
                 m_publishedEventUids.remove(previousEvent.uid());
-                Q_EMIT eventRemoved(previousEvent.uid());
+                emitEventRemoved(previousEvent.uid(),
+                                 QStringLiteral("event-delta batch %1/%2")
+                                     .arg(batchIndex + 1).arg(batchCount),
+                                 batchRemovalProgress, signalTimings);
             }
         } else if (newVisible) {
             if (m_publishedEventUids.contains(event.uid())) {
-                Q_EMIT eventModified(event);
+                emitEventModified(event, signalTimings);
             } else {
                 m_publishedEventUids.insert(event.uid());
                 additions.insert(startDay, event);
@@ -925,7 +1173,7 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
     }
 
     if (!additions.isEmpty()) {
-        Q_EMIT dataReady(additions);
+        emitDataReady(additions, signalTimings);
 
         // DaysModel::onDataReady() inserts the events, but only marks its
         // cached agenda data dirty when the additions include today's date.
@@ -938,19 +1186,40 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         // event's actual date. Our date-scoped UIDs also keep this safe when a
         // previous-date removal is queued by a newer Plasma implementation.
         for (auto it = additions.cbegin(); it != additions.cend(); ++it) {
-            Q_EMIT eventModified(it.value());
+            emitEventModified(it.value(), signalTimings);
         }
     }
+
+    m_pendingRevisionEventRemovedSignals += signalTimings.eventRemovedCount;
+    m_pendingRevisionEventModifiedSignals += signalTimings.eventModifiedCount;
+    m_pendingRevisionDataReadyEvents += signalTimings.dataReadyEvents;
+    logSignalEmissionTimings(QStringLiteral("event-delta batch %1/%2")
+                                 .arg(batchIndex + 1).arg(batchCount),
+                             signalTimings);
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: event-delta signal counts for batch"
+            << batchIndex + 1 << "of" << batchCount
+            << "eventRemoved" << signalTimings.eventRemovedCount
+            << "eventModified" << signalTimings.eventModifiedCount
+            << "dataReady events" << signalTimings.dataReadyEvents
+            << "revision totals so far: eventRemoved" << m_pendingRevisionEventRemovedSignals
+            << "eventModified" << m_pendingRevisionEventModifiedSignals
+            << "dataReady events" << m_pendingRevisionDataReadyEvents;
 
     m_receivedDeltaBatches.insert(batchIndex);
     if (m_receivedDeltaBatches.size() == m_pendingBatchCount) {
         m_loadedRevision = m_pendingRevision;
         m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
-        qInfo() << "Thunderbird Calendar [Plasma]: completed event-delta revision" << m_loadedRevision
-                << "published events" << m_publishedEventUids.size();
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: completed event-delta revision" << m_loadedRevision
+                << "published events" << m_publishedEventUids.size()
+                << "signal totals: eventRemoved" << m_pendingRevisionEventRemovedSignals
+                << "eventModified" << m_pendingRevisionEventModifiedSignals
+                << "dataReady events" << m_pendingRevisionDataReadyEvents;
         m_pendingRevision.clear();
         m_pendingPreviousRevision.clear();
         m_receivedDeltaBatches.clear();
         m_pendingBatchCount = 0;
+        m_pendingRevisionEventRemovedSignals = 0;
+        m_pendingRevisionEventModifiedSignals = 0;
+        m_pendingRevisionDataReadyEvents = 0;
     }
 }
