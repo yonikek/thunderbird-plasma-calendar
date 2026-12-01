@@ -6,6 +6,10 @@ A read-only bridge that makes calendars configured in Mozilla Thunderbird availa
 
 **Version 0.9.0** · **GPL-2.0-or-later** · Pre-1.0 release
 
+> **AI disclosure**
+>
+> This project is developed with extensive use of AI agents (large-language-model coding assistants). Much of the code, the tests and the documentation was written or modified by them. Review the code before relying on it, especially because the Thunderbird add-on runs with broad privileges (see below), and verify behaviour on your own system.
+
 > **Important compatibility and security notes**
 >
 > - The Thunderbird add-on uses an Experiment API to access Thunderbird's internal calendar interfaces. Thunderbird grants Experiment API add-ons broad, effectively unrestricted access to Thunderbird and your computer. Install it only when you trust the source.
@@ -317,6 +321,7 @@ Calendar-selection changes can trigger the upstream Plasma issue described at th
 - **Another profile is active:** close the other Thunderbird instance completely. Only one profile per Unix user can own the native-host lock.
 - **Native host not found:** check that the manifest is installed in a directory searched by Thunderbird and that its executable path exists and is executable.
 - **Flatpak cannot connect:** check the proxy on the session bus, the host manifest search path, the Flatpak `--talk-name=org.freedesktop.NativeMessagingProxy` permission and the Gecko preference value `2`.
+- **Plasma-side diagnostics:** the provider is silent by default apart from warnings; see [Plasma-side logs](#plasma-side-logs) to enable the `org.kde.thunderbirdcalendar` logging category.
 - **Plasma does not list the provider:** confirm that the plugin is installed under a Qt 6 `plasmacalendarplugins` directory and restart Plasma.
 
 ### Native-host timing logs
@@ -330,6 +335,27 @@ For a direct update, compare the extension's acknowledgement duration with the h
 
 ### Plasma-side logs
 
+The Plasma provider's diagnostics use the Qt logging category `org.kde.thunderbirdcalendar`. Debug and info messages are **off by default**, so they cost almost nothing (a flag check; the message arguments are not evaluated). Warnings, such as a rejected snapshot or a missed revision that could not be recovered, are always written to the user journal.
+
+Turn the diagnostics on only while investigating a problem: with a large calendar they write one journal line per `eventRemoved()` and `eventModified()` emission, which is itself slow. Choose one of these:
+
+- **Persistently**, in `~/.config/QtProject/qtlogging.ini` (create the file if necessary):
+
+  ```ini
+  [Rules]
+  org.kde.thunderbirdcalendar.debug=true
+  ```
+
+  Then restart Plasma Shell (`systemctl --user restart plasma-plasmashell`) or log out and back in. Remove the rule and restart again to turn the diagnostics off.
+
+- **For one session**, from a terminal. This replaces the running shell and ties it to that terminal:
+
+  ```sh
+  QT_LOGGING_RULES='org.kde.thunderbirdcalendar.debug=true' plasmashell --replace
+  ```
+
+The category is not registered with `kdebugsettings`, so it does not appear in that tool; use one of the methods above. Other rules in `QT_LOGGING_RULES` or `qtlogging.ini` are unaffected.
+
 Start the capture before restarting Plasma Shell so the log includes the provider's startup message:
 
 ```sh
@@ -338,7 +364,7 @@ journalctl --user -f -o short-precise \
   | tee "$HOME/thunderbird-plasma-calendar-plasma.log"
 ```
 
-Then restart Plasma Shell from another terminal or log out and back in. Reproduce the operation and stop the capture with Ctrl+C. The provider logs every `loadEventsForDateRange()` request with a monotonically increasing request number, requested start/end dates, whether the range matches the previous request, the number of consecutive repeated-range requests and the elapsed time since the previous request. Each publication is correlated with its request number (or with the notification that caused it), loaded revision and event count. For full-range publications it separately measures snapshot reading, selection/revision setup, event filtering/conversion, published-UID indexing and synchronous `dataReady()` delivery. This helps distinguish time spent preparing a publication in the plugin from time spent in directly connected Plasma receivers. It does not suppress repeated requests or publications. The provider also reports the number of `eventRemoved()`, `eventModified()` and `dataReady()` emissions, plus total, average and maximum time spent inside each signal emission. These timings include synchronous work performed by direct-connected receivers; they do not include work deferred by queued connections. For removal and modification loops it logs progress before the first signal and every 50 signals, and it logs before each `dataReady()` call, so the log can still show progress if a receiving Plasma slot stalls. Every `eventRemoved()` emission also gets an individual duration record after the synchronous receiver returns, including its position in the operation, expected count when known, source and elapsed milliseconds. If a receiver never returns, that individual timing record cannot be written; the preceding progress message remains available. These diagnostics include revision IDs and counts, not event titles, descriptions or locations.
+Then restart Plasma Shell as described above, from another terminal. Reproduce the operation and stop the capture with Ctrl+C. With the category enabled, the provider logs every `loadEventsForDateRange()` request with a monotonically increasing request number, requested start/end dates, whether the range matches the previous request, the number of consecutive repeated-range requests and the elapsed time since the previous request. Each publication is correlated with its request number (or with the notification that caused it), loaded revision and event count. For full-range publications it separately measures snapshot reading, selection/revision setup, event filtering/conversion, published-UID indexing and synchronous `dataReady()` delivery. This helps distinguish time spent preparing a publication in the plugin from time spent in directly connected Plasma receivers. It does not suppress repeated requests or publications. The provider also reports the number of `eventRemoved()`, `eventModified()` and `dataReady()` emissions, plus total, average and maximum time spent inside each signal emission. These timings include synchronous work performed by direct-connected receivers; they do not include work deferred by queued connections. For removal and modification loops it logs progress before the first signal and every 50 signals, and it logs before each `dataReady()` call, so the log can still show progress if a receiving Plasma slot stalls. Every `eventRemoved()` emission also gets an individual duration record after the synchronous receiver returns, including its position in the operation, expected count when known, source and elapsed milliseconds. If a receiver never returns, that individual timing record cannot be written; the preceding progress message remains available. These diagnostics include revision IDs and counts, not event titles, descriptions or locations.
 
 For a Plasma Shell crash, also capture the **unfiltered** user journal around the crash and inspect the core dump; the filtered command above intentionally excludes KDE, Qt and systemd crash messages:
 
