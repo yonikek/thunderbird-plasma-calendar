@@ -76,7 +76,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.kde.plasma.thunderbird_calendar.js
 # Plasma 6 CalendarEvents provider. This is discovered by EventPluginsManager
 # from the plasmacalendarplugins KPlugin namespace.
 kcoreaddons_add_plugin(thunderbirdcalendar
-    SOURCES src/calendareventplugin.cpp src/calendareventplugin.h
+    SOURCES src/calendareventplugin.cpp src/calendareventplugin.h src/plasmalogging.h
     INSTALL_NAMESPACE "plasmacalendarplugins"
 )
 target_link_libraries(thunderbirdcalendar PRIVATE
