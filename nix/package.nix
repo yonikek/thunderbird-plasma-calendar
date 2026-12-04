@@ -42,6 +42,11 @@ stdenv.mkDerivation {
 
   cmakeGenerator = "Ninja";
 
+  # The test programs are for development, and are neither built nor run when
+  # packaging. Run them from a development checkout (see the README).
+  cmakeFlags = [ "-DBUILD_TESTING=OFF" ];
+  doCheck = false;
+
   meta = {
     description = "Thunderbird calendar events for the KDE Plasma 6 Digital Clock";
     longDescription = ''

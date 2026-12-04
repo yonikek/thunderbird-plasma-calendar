@@ -54,8 +54,14 @@ private:
 
     void publishCurrentRange(const QString &source);
     void applyCalendarSelectionChanges();
-    void reconcileFromSnapshot(const QString &reason);
+    // republishUnchanged re-emits eventModified for every event that stays visible.
+    // Recovery needs that, because it cannot know what changed; a calendar-state
+    // change only adds or removes events and does not.
+    void reconcileFromSnapshot(const QString &reason, bool republishUnchanged = true);
     bool isCalendarSelected(const QString &calendarId) const;
+    // The same decision against an explicit set of stale calendars, so that the
+    // deltas of a revision can be judged by the state the revision establishes.
+    bool isCalendarSelected(const QString &calendarId, const QSet<QString> &staleIds) const;
     void emitEventRemoved(const QString &uid, const QString &source,
                           quint64 &operationCount, SignalEmissionTimings &timings,
                           quint64 expectedCount = 0);
@@ -77,6 +83,8 @@ private:
     bool m_hasPreviousDateRangeRequest = false;
     QSet<QString> m_selectedCalendarIds;
     QSet<QString> m_staleCalendarIds;
+    // Stale calendars reported by the delta revision that is being applied.
+    QSet<QString> m_pendingStaleCalendarIds;
     // Keep only the UIDs currently published to Plasma, not a second copy of
     // EventData. This small index allows an authoritative snapshot/journal
     // reconciliation after a missed D-Bus revision without duplicating events.

@@ -11,9 +11,10 @@ let consoleErrors = 0;
 const calendarItems = new Map();
 const calendarReadCounts = new Map();
 const calendarReadGates = new Map();
+const consoleLines = [];
 const mockConsole = {
   error: (...args) => { consoleErrors++; },
-  log: (...args) => realConsole.log(...args),
+  log: (...args) => { consoleLines.push(args.join(' ')); },
 };
 function dt(value) {
   const result = new Date(value);
@@ -249,8 +250,7 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
   await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: false });
 
   readFailure = true;
-  observers.calendar.onError(calendar, 'TEST', 'offline');
-  const second = await api.getSnapshot(start, end, options);
+  const second = await api.getSnapshot(start, end, { ...options, useCache: false });
   if (!second.calendars[0].stale) throw new Error('failed read was not marked stale');
   if (second.calendars[0].events.length !== 1) throw new Error('last-known-good events were not preserved');
   if (second.calendars[0].error !== 'provider offline') throw new Error('provider error not recorded');
@@ -289,6 +289,23 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
   let fallbackRefreshes = 0;
   api.onChanged.addListener(() => { fallbackRefreshes++; });
   api.onItemChanges.addListener(changes => directChanges.push(changes));
+
+  // A provider error is a diagnostic, not a calendar change: it must neither
+  // request a refresh nor invalidate the cached read of that calendar.
+  readFailure = false;
+  await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: false });
+  const readsBeforeProviderError = calendarReadCounts.get('calendar-1') || 0;
+  const refreshesBeforeProviderError = fallbackRefreshes;
+  observers.calendar.onError(calendar, 'TEST', 'offline');
+  if (fallbackRefreshes !== refreshesBeforeProviderError) {
+    throw new Error('a provider error requested a refresh');
+  }
+  await api.getSnapshot(start, end, { ...options, enableDebugLogs: false });
+  if ((calendarReadCounts.get('calendar-1') || 0) !== readsBeforeProviderError) {
+    throw new Error('a provider error invalidated the cached calendar');
+  }
+  if (directChanges.length !== 0) throw new Error('a provider error produced direct changes');
+
   observers.calendar.onAddItem(event);
   if (directChanges.length !== 1 || directChanges[0][0].operation !== 'add') {
     throw new Error('onAddItem did not emit a direct add change');
@@ -535,6 +552,216 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
   }
   await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: true });
 
+  // A change that overtakes a read is not a sync failure. The read completed, so
+  // its events are exported as ordinary data, the calendar is not marked stale
+  // (that would hide it for users who do not show stale events), and the result
+  // is not cached so that the next refresh reads the calendar again.
+  const freshCalendar = makeCalendar('fresh', 10);
+  manager.getCalendars = () => [freshCalendar];
+  let releaseFresh;
+  let markFreshStarted;
+  const freshStarted = new Promise(resolve => { markFreshStarted = resolve; });
+  calendarReadGates.set('fresh', {
+    promise: new Promise(resolve => { releaseFresh = resolve; }),
+    signalStarted: markFreshStarted
+  });
+  const freshSnapshotPromise = api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: false });
+  await freshStarted;
+  observers.calendar.onLoad(freshCalendar);
+  releaseFresh();
+  const freshSnapshot = await freshSnapshotPromise;
+  calendarReadGates.delete('fresh');
+  const freshEntry = freshSnapshot.calendars[0];
+  if (freshEntry.stale || freshEntry.status !== 'ok' || freshEntry.error) {
+    throw new Error('a read overtaken by an ordinary change must not be marked stale');
+  }
+  if (freshEntry.events.length !== 1) {
+    throw new Error('a completed read overtaken by a change exported no events although it had read one');
+  }
+  const readsBeforeRepeat = calendarReadCounts.get('fresh') || 0;
+  await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: true });
+  if ((calendarReadCounts.get('fresh') || 0) !== readsBeforeRepeat + 1) {
+    throw new Error('a read overtaken by a change must not be cached');
+  }
+
+  // A provider batch that begins during a read with nothing cached still makes
+  // the calendar stale: the read may be a partial state of the sync.
+  const batchedCalendar = makeCalendar('batched', 10);
+  manager.getCalendars = () => [batchedCalendar];
+  let releaseBatched;
+  let markBatchedStarted;
+  const batchedStarted = new Promise(resolve => { markBatchedStarted = resolve; });
+  calendarReadGates.set('batched', {
+    promise: new Promise(resolve => { releaseBatched = resolve; }),
+    signalStarted: markBatchedStarted
+  });
+  const batchedSnapshotPromise = api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: false });
+  await batchedStarted;
+  observers.calendar.onStartBatch(batchedCalendar);
+  releaseBatched();
+  const batchedEntry = (await batchedSnapshotPromise).calendars[0];
+  calendarReadGates.delete('batched');
+  observers.calendar.onEndBatch(batchedCalendar);
+  if (batchedEntry.stale !== true || batchedEntry.status === 'ok' || batchedEntry.retryable !== false) {
+    throw new Error('a read overlapping a provider batch must be reported as stale and not retryable');
+  }
+
+  // A provider batch that starts AND ends while a read is running leaves no
+  // trace once it has closed, yet the read may mix states from before and after
+  // the sync. A per-calendar batch generation makes the read stale anyway.
+  async function readDuring(calendarObject, duringRead, extraOptions = {}) {
+    const id = calendarObject.id;
+    let release;
+    let markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    calendarReadGates.set(id, {
+      promise: new Promise(resolve => { release = resolve; }),
+      signalStarted: markStarted
+    });
+    const pending = api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: false, ...extraOptions });
+    await started;
+    duringRead();
+    release();
+    const result = await pending;
+    calendarReadGates.delete(id);
+    return result.calendars[0];
+  }
+  const closedBatch = target => () => {
+    observers.calendar.onStartBatch(target);
+    observers.calendar.onEndBatch(target);
+  };
+  // With a previous result the entry carries its events and status "stale";
+  // with nothing cached it is empty and its status is "error".
+  const requireStaleNotRetryable = (entry, expectedEvents, what) => {
+    const expectedStatus = expectedEvents > 0 ? 'stale' : 'error';
+    if (entry.stale !== true || entry.status !== expectedStatus || entry.retryable !== false) {
+      throw new Error(`${what}: expected a stale, non-retryable result, saw ${JSON.stringify({
+        stale: entry.stale, status: entry.status, retryable: entry.retryable })}`);
+    }
+    if (entry.events.length !== expectedEvents) {
+      throw new Error(`${what}: expected ${expectedEvents} events, saw ${entry.events.length}`);
+    }
+  };
+
+  // (1) The batch closed before the read finished, with a previous result cached:
+  //     the previous events are kept and a repair refresh was requested.
+  const closedBatchCalendar = makeCalendar('gen-cached', 10);
+  manager.getCalendars = () => [closedBatchCalendar];
+  const primed = (await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: false })).calendars[0];
+  if (primed.status !== 'ok' || primed.events.length !== 1) throw new Error('could not prime the cache for the batch generation test');
+  const refreshesBeforeClosedBatch = fallbackRefreshes;
+  requireStaleNotRetryable(
+    await readDuring(closedBatchCalendar, closedBatch(closedBatchCalendar)), 1,
+    'a batch that started and ended during the read, previous result cached');
+  if (fallbackRefreshes <= refreshesBeforeClosedBatch) {
+    throw new Error('the end of a batch that overlapped a read did not request a repair refresh');
+  }
+
+  // (2) The same with nothing cached: stale and empty, for the host to preserve.
+  const uncachedCalendar = makeCalendar('gen-empty', 10);
+  manager.getCalendars = () => [uncachedCalendar];
+  requireStaleNotRetryable(
+    await readDuring(uncachedCalendar, closedBatch(uncachedCalendar)), 0,
+    'a batch that started and ended during the read, nothing cached');
+
+  // (3) A batch that cannot be attributed to a calendar affects every read.
+  const globalBatchCalendar = makeCalendar('gen-global', 10);
+  manager.getCalendars = () => [globalBatchCalendar];
+  requireStaleNotRetryable(
+    await readDuring(globalBatchCalendar, closedBatch(null)), 0,
+    'an unattributed batch during the read');
+
+  // (4) A batch of another calendar does not matter.
+  const readCalendar = makeCalendar('gen-read', 10);
+  const otherCalendar = makeCalendar('gen-other', 10);
+  manager.getCalendars = () => [readCalendar];
+  const unaffected = await readDuring(readCalendar, closedBatch(otherCalendar));
+  if (unaffected.stale || unaffected.status !== 'ok' || unaffected.events.length !== 1) {
+    throw new Error('a batch of another calendar must not affect the read');
+  }
+  const readsAfterOther = calendarReadCounts.get('gen-read') || 0;
+  await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: true });
+  if ((calendarReadCounts.get('gen-read') || 0) !== readsAfterOther) {
+    throw new Error('a read unaffected by another calendar\'s batch must have been cached');
+  }
+
+  // (5) A batch that finished before the read began is part of the past.
+  const finishedBeforeCalendar = makeCalendar('gen-before', 10);
+  manager.getCalendars = () => [finishedBeforeCalendar];
+  closedBatch(finishedBeforeCalendar)();
+  const afterFinishedBatch = (await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: false })).calendars[0];
+  if (afterFinishedBatch.stale || afterFinishedBatch.status !== 'ok') {
+    throw new Error('a batch that ended before the read began must not make the read stale');
+  }
+  const readsBeforeCachedRepeat = calendarReadCounts.get('gen-before') || 0;
+  await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: true });
+  if ((calendarReadCounts.get('gen-before') || 0) !== readsBeforeCachedRepeat) {
+    throw new Error('a read that began after a batch ended must be cached');
+  }
+
+  // (6) Ordinary item and property changes during a read still give ordinary,
+  //     uncached data: not stale and not retryable-flagged.
+  const changedCalendar = makeCalendar('gen-item', 10);
+  manager.getCalendars = () => [changedCalendar];
+  const directChangesBefore = directChanges.length;
+  const itemChange = () => {
+    observers.calendar.onAddItem(Object.assign(Object.create(event), { calendar: changedCalendar }));
+    observers.calendar.onPropertyChanged(changedCalendar, 'name', 'renamed', 'gen-item');
+  };
+  const overtaken = await readDuring(changedCalendar, itemChange);
+  directChanges.length = directChangesBefore;
+  if (overtaken.stale || overtaken.status !== 'ok' || overtaken.error || overtaken.events.length !== 1) {
+    throw new Error('an ordinary change during the read must give a non-stale result');
+  }
+  const readsBeforeUncachedRepeat = calendarReadCounts.get('gen-item') || 0;
+  await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: true });
+  if ((calendarReadCounts.get('gen-item') || 0) !== readsBeforeUncachedRepeat + 1) {
+    throw new Error('a read overtaken by an ordinary change must not be cached');
+  }
+
+  // Everything kept per calendar is forgotten when the calendar disappears, also
+  // for calendars that only ever had a batch or a version bump and never a
+  // cached read. The debug line reports how much is being tracked.
+  const trackedCounts = async () => {
+    consoleLines.length = 0;
+    api.setDebugLogging(true);
+    await api.getSnapshot(start, end, { ...options, enableDebugLogs: true });
+    api.setDebugLogging(false);
+    const line = consoleLines.find(text => text.includes('tracking '));
+    if (!line) throw new Error('the timing line did not report what is being tracked');
+    const match = /tracking (\d+) cached results, (\d+) versions, (\d+) batch counters/.exec(line);
+    if (!match) throw new Error(`unexpected tracking report: ${line}`);
+    return { cached: Number(match[1]), versions: Number(match[2]), batches: Number(match[3]) };
+  };
+  const keptCalendar = makeCalendar('prune-kept', 10);
+  const goneCalendar = makeCalendar('prune-gone', 10);
+  const neverCachedCalendar = makeCalendar('prune-never-cached', 10);
+  manager.getCalendars = () => [keptCalendar, goneCalendar];
+  closedBatch(keptCalendar)();
+  closedBatch(goneCalendar)();
+  closedBatch(neverCachedCalendar)();   // a batch counter and version for a calendar that is never read
+  const beforePrune = await trackedCounts();
+  if (beforePrune.cached !== 2) throw new Error(`expected 2 cached results, saw ${beforePrune.cached}`);
+  if (beforePrune.versions !== 2 || beforePrune.batches !== 2) {
+    throw new Error(`a calendar that is not listed must not be tracked: ${JSON.stringify(beforePrune)}`);
+  }
+  manager.getCalendars = () => [keptCalendar];
+  const afterPrune = await trackedCounts();
+  if (afterPrune.cached !== 1 || afterPrune.versions !== 1 || afterPrune.batches !== 1) {
+    throw new Error(`a calendar that disappeared must be forgotten everywhere: ${JSON.stringify(afterPrune)}`);
+  }
+  manager.getCalendars = () => [];
+  const afterAllGone = await trackedCounts();
+  if (afterAllGone.cached !== 0 || afterAllGone.versions !== 0 || afterAllGone.batches !== 0) {
+    throw new Error(`nothing may be tracked when no calendar exists: ${JSON.stringify(afterAllGone)}`);
+  }
+  // A calendar that returns under the same id starts afresh and reads normally.
+  manager.getCalendars = () => [goneCalendar];
+  const returned = (await api.getSnapshot(start, end, { ...options, enableDebugLogs: false, useCache: true })).calendars[0];
+  if (returned.stale || returned.status !== 'ok' || returned.events.length !== 1) {
+    throw new Error('a calendar that returns after being forgotten must read normally');
+  }
+
   // Five calendars are used to verify that at most three providers are active.
   manager.getCalendars = () => [
     makeCalendar('a', 25), makeCalendar('b', 25), makeCalendar('c', 25),
@@ -553,7 +780,7 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
   if (timedOut.calendars[0].status !== 'error') throw new Error('timed-out calendar did not report an error state');
   if (timeoutElapsed < 4900 || timeoutElapsed > 9000) throw new Error(`query timeout duration unexpected: ${timeoutElapsed} ms`);
 
-  console.log('Experiment API mock tests passed: independent truncation, floating-time/DST serialization, last-good fallback, debug gating, direct add/modify/move/remove notifications, oversized recurrence fallback, cross-calendar cache invalidation, batch/snapshot race guards, batch coalescing, concurrency <= 3, query timeout.');
+  console.log('Experiment API mock tests passed: independent truncation, floating-time/DST serialization, last-good fallback, debug gating, direct add/modify/move/remove notifications, oversized recurrence fallback, cross-calendar cache invalidation, batch/snapshot race guards, batches that start and end during a read, pruning of per-calendar bookkeeping, batch coalescing, concurrency <= 3, query timeout.');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
