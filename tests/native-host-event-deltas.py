@@ -354,6 +354,7 @@ def inside_test(host_path: Path) -> int:
             second_revision = stored["contentRevision"]
             assert envelope["previousRevision"] == initial_revision
             assert envelope["revision"] == second_revision
+            assert envelope["staleCalendarIds"] == [], envelope
 
             # A calendar-metadata-only change advances the revision with an
             # empty batch. This keeps the plugin's next delta base in sync even
@@ -380,6 +381,76 @@ def inside_test(host_path: Path) -> int:
             metadata_journal = cache_file.with_name("events.journal").read_text(encoding="utf-8").splitlines()
             assert len(metadata_journal) == 1, metadata_journal
             assert json.loads(metadata_journal[0])["baseRevision"] == metadata_revision
+            assert metadata_envelope["staleCalendarIds"] == [], metadata_envelope
+
+            # A calendar that becomes stale can change nothing but its state.
+            # The extension reports it as stale and empty when nothing was read;
+            # the host keeps the events it knows, so no event delta is emitted,
+            # but every batch must still name the stale calendars so that the
+            # plugin can hide or show the calendar's events.
+            stale_snapshot = make_snapshot([])
+            stale_snapshot["calendars"][0].update(
+                name="Renamed test calendar", stale=True, retryable=True, status="error",
+                error="provider offline")
+            response = send_request(host, {
+                "type": "snapshot", "requestId": "become-stale", "debugLogs": False,
+                "snapshot": stale_snapshot,
+            })
+            assert response.get("ok") is True, response
+            stale_payload = wait_signal(monitor_lines, "EventsDelta")
+            if stale_payload is None:
+                raise AssertionError("a calendar becoming stale did not emit an EventsDelta batch")
+            stale_envelope = json.loads(stale_payload)
+            assert stale_envelope["deltas"] == [], stale_envelope
+            assert stale_envelope["staleCalendarIds"] == ["test-calendar"], stale_envelope
+            assert stale_envelope["previousRevision"] == metadata_revision, stale_envelope
+            stored = json.loads(cache_file.read_text(encoding="utf-8"))
+            assert stored["contentRevision"] == stale_envelope["revision"], stored
+            assert {event["uid"] for event in stored["calendars"][0]["events"]} == {
+                "test-calendar:event-1:", "test-calendar:event-2:"
+            }, "a stale, empty calendar must keep the events the host already holds"
+            assert stored["calendars"][0].get("stale") is True, stored
+
+            # Direct observer changes do not alter calendar state, but their
+            # batches must still report the stale set.
+            response = send_request(host, {
+                "type": "eventChanges", "requestId": "change-while-stale", "debugLogs": False,
+                "changes": [{"operation": "add", "calendarId": "test-calendar",
+                              "event": make_event("test-calendar:event-9:", "Added while stale")}],
+            })
+            assert response.get("ok") is True, response
+            direct_payload = wait_signal(monitor_lines, "EventsDelta")
+            if direct_payload is None:
+                raise AssertionError("a direct change while stale did not emit an EventsDelta batch")
+            direct_stale_envelope = json.loads(direct_payload)
+            assert direct_stale_envelope["staleCalendarIds"] == ["test-calendar"], direct_stale_envelope
+            assert [d["operation"] for d in direct_stale_envelope["deltas"]] == ["add"], direct_stale_envelope
+            previous_stale_revision = direct_stale_envelope["revision"]
+
+            # Recovery: healthy again, with the same events (event-9 is not part
+            # of the extension's view, so it is removed).
+            healthy_snapshot = make_snapshot([
+                make_event("test-calendar:event-1:", "Modified title"),
+                make_event("test-calendar:event-2:", "New event"),
+            ])
+            healthy_snapshot["calendars"][0]["name"] = "Renamed test calendar"
+            response = send_request(host, {
+                "type": "snapshot", "requestId": "become-healthy", "debugLogs": False,
+                "snapshot": healthy_snapshot,
+            })
+            assert response.get("ok") is True, response
+            healthy_payload = wait_signal(monitor_lines, "EventsDelta")
+            if healthy_payload is None:
+                raise AssertionError("a calendar recovering did not emit an EventsDelta batch")
+            healthy_envelope = json.loads(healthy_payload)
+            assert healthy_envelope["staleCalendarIds"] == [], healthy_envelope
+            assert healthy_envelope["previousRevision"] == previous_stale_revision, healthy_envelope
+            assert [(d["operation"], d["event"]["uid"]) for d in healthy_envelope["deltas"]] == [
+                ("remove", "test-calendar:event-9:")
+            ], healthy_envelope
+            stored = json.loads(cache_file.read_text(encoding="utf-8"))
+            assert "stale" not in stored["calendars"][0] or stored["calendars"][0]["stale"] is False, stored
+            metadata_revision = healthy_envelope["revision"]
 
             # More than one signal's worth of changes must be split into
             # ordered batches, all sharing the same revision pair.
@@ -408,6 +479,7 @@ def inside_test(host_path: Path) -> int:
             assert [len(item["deltas"]) for item in batches] == [64, 1], batches
             assert all(item["previousRevision"] == metadata_revision for item in batches), batches
             assert len({item["revision"] for item in batches}) == 1, batches
+            assert all(item["staleCalendarIds"] == [] for item in batches), batches
             assert all(delta["operation"] == "add" for item in batches for delta in item["deltas"])
             stored = json.loads(cache_file.read_text(encoding="utf-8"))
             stored_events = stored["calendars"][0]["events"]
