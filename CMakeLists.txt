@@ -56,6 +56,23 @@ if(BUILD_TESTING)
     target_link_libraries(thunderbird-calendar-revision-chain-test PRIVATE Qt6::Core)
     add_test(NAME thunderbird-calendar-revision-chain
         COMMAND thunderbird-calendar-revision-chain-test)
+
+    # Runs the real Plasma provider against temporary cache files. It needs no
+    # D-Bus session; envelopes are delivered by invoking the provider's slot.
+    add_executable(thunderbird-calendar-plugin-stale-test
+        tests/plugin-stale-transitions.cpp
+        src/calendareventplugin.cpp
+        src/calendareventplugin.h
+    )
+    target_include_directories(thunderbird-calendar-plugin-stale-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(thunderbird-calendar-plugin-stale-test PRIVATE
+        Qt6::Core
+        Qt6::DBus
+        KF6::CalendarEvents
+        KF6::ConfigCore
+    )
+    add_test(NAME thunderbird-calendar-plugin-stale-transitions
+        COMMAND thunderbird-calendar-plugin-stale-test)
 endif()
 
 add_executable(thunderbird-calendar-native-host src/nativehost.cpp)

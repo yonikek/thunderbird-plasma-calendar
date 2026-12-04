@@ -51,7 +51,7 @@ Plasma Digital Clock agenda
 
 ### Synchronisation and recovery
 
-The extension performs a full snapshot when it starts, when recovery is needed, after relevant settings or calendar metadata changes, and during a periodic safety refresh. The default export window covers **90 days in the past** and **360 days in the future**. Calendars are queried in 30-day chunks, with up to three calendars queried concurrently. A query timeout or provider error is isolated to that calendar; its last successful events are retained and marked stale instead of being replaced with an empty list.
+The extension performs a full snapshot when it starts, when recovery is needed, after relevant settings or calendar metadata changes, and during a periodic safety refresh. The default export window covers **90 days in the past** and **360 days in the future**. Calendars are queried in 30-day chunks, with up to three calendars queried concurrently. A query timeout or provider error is isolated to that calendar; its last successful events are retained and marked stale instead of being replaced with an empty list. If the extension has nothing cached for such a calendar (for example right after Thunderbird starts), the native host keeps the events it already holds for it, still marked stale, rather than treating the empty list as a deletion. A calendar that changes while it is being read exports what was read as ordinary data, without caching it, and is read again by the refresh that the change requests; only a read that overlaps a provider batch is marked stale, even if the batch started and ended entirely during the read (each calendar keeps a count of the batches it has started), because what was read may mix the states before and after the sync. If the native host stops acknowledging messages, the extension closes that connection and reconnects automatically. Late messages from a connection that was already abandoned are ignored. Every event-delta batch the native host sends also lists the stale calendars (`staleCalendarIds`), because a calendar can become stale or healthy without any event changing. When a revision completes with a different list and stale events are hidden, the Plasma provider rebuilds its view from the durable snapshot so that the calendar's events disappear or reappear; it does not re-publish events that stay visible. The deltas of that revision are judged by the new stale list, so a calendar that is becoming stale is never given new events that the rebuild would remove again.
 
 For ordinary changes, Thunderbird's `onAddItem`, `onModifyItem` and `onDeleteItem` observer callbacks send incremental updates. The extension coalesces changes by calendar ID and event UID. The native host appends a checksummed journal record and synchronises it to disk before acknowledging the update or notifying Plasma.
 
@@ -268,10 +268,11 @@ node tests/experiment-api.cjs
 node tests/settings.cjs
 node tests/background-ack.cjs
 node tests/background-errors.cjs
+node tests/background-reconnect.cjs
 node tests/native-message-limit.cjs
 ```
 
-They cover settings migration and clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries.
+They cover reconnecting after an unresponsive native host, settings migration and clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries.
 
 ### C++ and native-host tests
 
@@ -283,13 +284,14 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-The Qt tests cover floating-time parsing under `Europe/London`, `America/New_York` and `Asia/Tokyo`, stale-event visibility, cache retry behaviour and deterministic revision-chain hashing.
+The Qt tests cover floating-time parsing under `Europe/London`, `America/New_York` and `Asia/Tokyo`, stale-event visibility and the stale-calendar list of event-delta envelopes, cache retry behaviour, deterministic revision-chain hashing, and the real Plasma provider driven with delta envelopes (`thunderbird-calendar-plugin-stale-transitions`: calendars becoming stale or healthy, alone or together with event changes, while stale events are hidden or shown; multi-batch revisions; inconsistent or missing stale lists and recovery through the cache poll).
 
 After building the native host, run the frame-size and timing tests:
 
 ```sh
 python3 tests/native-host-limit.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-timing.py ./build/bin/thunderbird-calendar-native-host
+python3 tests/native-host-stale-calendars.py ./build/bin/thunderbird-calendar-native-host
 ```
 
 The D-Bus event-delta integration test requires `dbus-run-session`, `dbus-monitor` and `dbus-send`:
@@ -298,7 +300,7 @@ The D-Bus event-delta integration test requires `dbus-run-session`, `dbus-monito
 python3 tests/native-host-event-deltas.py ./build/bin/thunderbird-calendar-native-host
 ```
 
-It exercises snapshot notification, the single-profile lock, snapshot diffing, direct add/modify/remove changes, date moves, batching, journal replay, interrupted appends, compaction, restart recovery, legacy journal migration and missing-calendar recovery. It also verifies revision-chain hashes and snapshot checkpoints against an independent Python implementation, and includes a 50,000-event performance fixture.
+It exercises snapshot notification, the stale-calendar list in every delta batch, the single-profile lock, snapshot diffing, direct add/modify/remove changes, date moves, batching, journal replay, interrupted appends, compaction, restart recovery, legacy journal migration and missing-calendar recovery. It also verifies revision-chain hashes and snapshot checkpoints against an independent Python implementation, and includes a 50,000-event performance fixture.
 
 ### Live integration check
 
