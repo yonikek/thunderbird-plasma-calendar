@@ -6,6 +6,7 @@
  * checksummed journal and fsync'd before D-Bus delivery. The complete recovery
  * snapshot is atomically compacted periodically, keeping routine updates small.
  */
+#include "calendarvisibility.h"
 #include "revisionutils.h"
 
 #include <QCoreApplication>
@@ -294,7 +295,12 @@ void notifyPlasma()
     QCoreApplication::processEvents();
 }
 
-void notifyEventDeltas(const QJsonArray &deltas, const QString &previousRevision, const QString &revision)
+// staleCalendarIds is the sorted list of stale calendars after this revision.
+// It is part of every batch because the plugin cannot learn calendar-level state
+// from event deltas, and a calendar can become stale or healthy without any
+// event changing.
+void notifyEventDeltas(const QJsonArray &deltas, const QString &previousRevision, const QString &revision,
+                       const QJsonArray &staleCalendarIds)
 {
     // Emit an empty batch too when only non-event snapshot metadata changed.
     // It advances the plugin's revision so the next real delta has a valid base.
@@ -314,6 +320,7 @@ void notifyEventDeltas(const QJsonArray &deltas, const QString &previousRevision
             {QStringLiteral("revision"), revision},
             {QStringLiteral("batchIndex"), static_cast<int>(batchIndex)},
             {QStringLiteral("batchCount"), static_cast<int>(batchCount)},
+            {QStringLiteral("staleCalendarIds"), staleCalendarIds},
             {QStringLiteral("deltas"), batch},
         };
         QDBusMessage signal = QDBusMessage::createSignal(
@@ -1029,6 +1036,52 @@ bool ensureJournalReady(const QString &journalPath, const QString &currentRevisi
     return resetJournal(journalPath, currentRevision, error);
 }
 
+// A calendar reported as stale with no events (for example a provider that was
+// still loading, or failed before anything could be read) must not erase events
+// that are already known. Keep the cached events for such a calendar; it stays
+// marked stale. A calendar that is missing from the snapshot altogether has
+// been removed and is not preserved.
+QJsonObject preserveStaleCalendarEvents(const QJsonObject &incoming, const QJsonObject *cached)
+{
+    if (!cached) {
+        return incoming;
+    }
+    QHash<QString, QJsonArray> cachedEvents;
+    const QJsonArray cachedCalendars = cached->value(QStringLiteral("calendars")).toArray();
+    for (const QJsonValue &value : cachedCalendars) {
+        const QJsonObject calendar = value.toObject();
+        const QJsonArray events = calendar.value(QStringLiteral("events")).toArray();
+        if (!events.isEmpty()) {
+            cachedEvents.insert(calendar.value(QStringLiteral("id")).toString(), events);
+        }
+    }
+    if (cachedEvents.isEmpty()) {
+        return incoming;
+    }
+
+    QJsonArray calendars = incoming.value(QStringLiteral("calendars")).toArray();
+    bool preserved = false;
+    for (qsizetype index = 0; index < calendars.size(); ++index) {
+        QJsonObject calendar = calendars.at(index).toObject();
+        if (!isStaleCalendar(calendar) || !calendar.value(QStringLiteral("events")).toArray().isEmpty()) {
+            continue;
+        }
+        const auto known = cachedEvents.constFind(calendar.value(QStringLiteral("id")).toString());
+        if (known == cachedEvents.constEnd()) {
+            continue;
+        }
+        calendar.insert(QStringLiteral("events"), known.value());
+        calendars.replace(index, calendar);
+        preserved = true;
+    }
+    if (!preserved) {
+        return incoming;
+    }
+    QJsonObject merged = incoming;
+    merged.insert(QStringLiteral("calendars"), calendars);
+    return merged;
+}
+
 bool acceptSnapshot(const QJsonObject &message,
                     QString *error,
                     QString *errorCode,
@@ -1045,22 +1098,16 @@ bool acceptSnapshot(const QJsonObject &message,
         *error = QStringLiteral("snapshot must be an object");
         return false;
     }
-    const QJsonObject snapshot = snapshotValue.toObject();
+    const QJsonObject incomingSnapshot = snapshotValue.toObject();
 
     QElapsedTimer phase;
     phase.start();
-    if (!validateSnapshot(snapshot, error)) {
+    if (!validateSnapshot(incomingSnapshot, error)) {
         timings->validationMs = phase.nsecsElapsed() / 1000000.0;
         *errorCode = QStringLiteral("INVALID_SNAPSHOT");
         return false;
     }
     timings->validationMs = phase.nsecsElapsed() / 1000000.0;
-
-    phase.restart();
-    const QByteArray digest = contentDigest(snapshot);
-    timings->contentHashMs = phase.nsecsElapsed() / 1000000.0;
-    const QString revision = QString::fromLatin1(digest.toHex());
-    timings->revision = revision;
 
     phase.restart();
     const QString directory = cacheDirectory();
@@ -1098,6 +1145,15 @@ bool acceptSnapshot(const QJsonObject &message,
     }
     timings->cachePreparationMs = timings->cacheDirectoryMs + timings->existingCacheReadMs
         + timings->cacheValidationMs + timings->journalReplayMs;
+
+    // Merge before hashing, so the revision describes what is actually stored.
+    const QJsonObject snapshot = preserveStaleCalendarEvents(incomingSnapshot, hasCachedSnapshot ? &cachedSnapshot : nullptr);
+
+    phase.restart();
+    const QByteArray digest = contentDigest(snapshot);
+    timings->contentHashMs = phase.nsecsElapsed() / 1000000.0;
+    const QString revision = QString::fromLatin1(digest.toHex());
+    timings->revision = revision;
 
     if (hasCachedSnapshot && digest == contentDigest(cachedSnapshot) && QFile::exists(cachePath)) {
         timings->unchanged = true;
@@ -1170,7 +1226,8 @@ bool acceptSnapshot(const QJsonObject &message,
 
     phase.restart();
     if (incrementalUpdate) {
-        notifyEventDeltas(deltas, previousRevision, revision);
+        notifyEventDeltas(deltas, previousRevision, revision,
+                          staleCalendarIdArray(cachedSnapshot.value(QStringLiteral("calendars")).toArray()));
     } else {
         notifyPlasma();
     }
@@ -1517,7 +1574,8 @@ bool acceptEventChanges(const QJsonObject &message,
     hasCachedSnapshot = true;
 
     phase.restart();
-    notifyEventDeltas(deltas, previousRevision, revision);
+    notifyEventDeltas(deltas, previousRevision, revision,
+                      staleCalendarIdArray(cachedSnapshot.value(QStringLiteral("calendars")).toArray()));
     timings->dbusNotifyMs = phase.nsecsElapsed() / 1000000.0;
 
     if (journalRecordCount >= CompactJournalAfterRecords || journalBytes >= CompactJournalAfterBytes) {

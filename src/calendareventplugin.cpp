@@ -82,19 +82,6 @@ QSet<QString> eventUids(const QMultiHash<QDate, CalendarEvents::EventData> &even
     return result;
 }
 
-QSet<QString> staleCalendarIds(const QJsonArray &calendars)
-{
-    QSet<QString> result;
-    for (const QJsonValue &value : calendars) {
-        const QJsonObject calendar = value.toObject();
-        const QString id = calendar.value(QStringLiteral("id")).toString();
-        if (!id.isEmpty() && isStaleCalendar(calendar)) {
-            result.insert(id);
-        }
-    }
-    return result;
-}
-
 bool showStaleEventsFromConfig()
 {
     const KConfigGroup group = KSharedConfig::openConfig()->group(QString::fromLatin1(ConfigGroupName));
@@ -592,8 +579,13 @@ void ThunderbirdCalendarEventsPlugin::loadEventsForDateRange(const QDate &startD
 
 bool ThunderbirdCalendarEventsPlugin::isCalendarSelected(const QString &calendarId) const
 {
+    return isCalendarSelected(calendarId, m_staleCalendarIds);
+}
+
+bool ThunderbirdCalendarEventsPlugin::isCalendarSelected(const QString &calendarId, const QSet<QString> &staleIds) const
+{
     const bool selected = !m_hasExplicitSelection || m_selectedCalendarIds.contains(calendarId);
-    return selected && (m_showStaleEvents || !m_staleCalendarIds.contains(calendarId));
+    return selected && (m_showStaleEvents || !staleIds.contains(calendarId));
 }
 
 void ThunderbirdCalendarEventsPlugin::emitEventRemoved(const QString &uid, const QString &source,
@@ -781,6 +773,7 @@ void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
     const qint64 selectionAndRevisionNs = stageTimer.nsecsElapsed();
     m_pendingRevision.clear();
     m_pendingPreviousRevision.clear();
+    m_pendingStaleCalendarIds.clear();
     m_receivedDeltaBatches.clear();
     m_pendingBatchCount = 0;
     m_pendingRevisionEventRemovedSignals = 0;
@@ -880,6 +873,7 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
     m_publishedEventUids = newUids;
     m_pendingRevision.clear();
     m_pendingPreviousRevision.clear();
+    m_pendingStaleCalendarIds.clear();
     m_receivedDeltaBatches.clear();
     m_pendingBatchCount = 0;
     m_pendingRevisionEventRemovedSignals = 0;
@@ -909,7 +903,7 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
             << "eventModified" << signalTimings.eventModifiedCount;
 }
 
-void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reason)
+void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reason, bool republishUnchanged)
 {
     QString error;
     const QJsonObject snapshot = readSnapshot(&error);
@@ -985,6 +979,7 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
     m_loadedRevision = newRevision;
     m_pendingRevision.clear();
     m_pendingPreviousRevision.clear();
+    m_pendingStaleCalendarIds.clear();
     m_receivedDeltaBatches.clear();
     m_pendingBatchCount = 0;
     m_pendingRevisionEventRemovedSignals = 0;
@@ -1000,8 +995,10 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
             emitEventModified(it.value(), signalTimings);
         }
     }
-    for (const auto &event : std::as_const(updates)) {
-        emitEventModified(event, signalTimings);
+    if (republishUnchanged) {
+        for (const auto &event : std::as_const(updates)) {
+            emitEventModified(event, signalTimings);
+        }
     }
     logSignalEmissionTimings(QStringLiteral("snapshot reconciliation: ") + reason, signalTimings);
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: reconciled missed updates from the recovery snapshot; reason"
@@ -1037,6 +1034,14 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         || batchIndex < 0 || batchCount < 1 || batchIndex >= batchCount) {
         return;
     }
+    QSet<QString> envelopeStaleIds;
+    if (!staleCalendarIdsFromEnvelope(envelope, &envelopeStaleIds)) {
+        // Without the calendar state the visibility of events cannot be kept in
+        // step. The cache fingerprint stays unreconciled, so the next poll
+        // recovers from the durable snapshot and journal.
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: ignoring an event-delta batch without a valid staleCalendarIds list";
+        return;
+    }
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: received event-delta batch" << batchIndex + 1 << "of" << batchCount
             << "deltas" << envelope.value(QStringLiteral("deltas")).toArray().size()
             << "from" << previousRevision << "to" << revision;
@@ -1054,13 +1059,15 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         }
         m_pendingPreviousRevision = previousRevision;
         m_pendingRevision = revision;
+        m_pendingStaleCalendarIds = envelopeStaleIds;
         m_pendingBatchCount = batchCount;
         m_receivedDeltaBatches.clear();
         m_pendingRevisionEventRemovedSignals = 0;
         m_pendingRevisionEventModifiedSignals = 0;
         m_pendingRevisionDataReadyEvents = 0;
     } else if (m_pendingPreviousRevision != previousRevision
-               || m_pendingRevision != revision || m_pendingBatchCount != batchCount) {
+               || m_pendingRevision != revision || m_pendingBatchCount != batchCount
+               || m_pendingStaleCalendarIds != envelopeStaleIds) {
         qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: overlapping event-delta batch; reconciling from the durable journal";
         reconcileFromSnapshot(QStringLiteral("overlapping D-Bus delta batches"));
         return;
@@ -1089,7 +1096,10 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         const QJsonObject delta = deltaValue.toObject();
         const QString operation = delta.value(QStringLiteral("operation")).toString();
         const QString calendarId = delta.value(QStringLiteral("calendarId")).toString();
-        const bool selected = isCalendarSelected(calendarId);
+        // Judge the deltas by the state this revision establishes. A calendar
+        // that is becoming stale must not have new events published only for the
+        // rebuild at the end of the revision to remove them again.
+        const bool selected = isCalendarSelected(calendarId, m_pendingStaleCalendarIds);
 
         const QJsonObject source = delta.value(QStringLiteral("event")).toObject();
         CalendarEvents::EventData event;
@@ -1208,7 +1218,19 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
     m_receivedDeltaBatches.insert(batchIndex);
     if (m_receivedDeltaBatches.size() == m_pendingBatchCount) {
         m_loadedRevision = m_pendingRevision;
-        m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
+        // The deltas only describe events. A calendar becoming stale or healthy
+        // changes which events are visible without changing any event, and an
+        // empty batch is sent for exactly that kind of metadata-only change.
+        const bool staleStateChanged = m_pendingStaleCalendarIds != m_staleCalendarIds;
+        const bool rebuildView = staleStateChanged && !m_showStaleEvents;
+        if (staleStateChanged && m_showStaleEvents) {
+            // Stale events are shown anyway, so nothing becomes visible or
+            // hidden. Keep the baseline current for the next revision.
+            m_staleCalendarIds = m_pendingStaleCalendarIds;
+        }
+        if (!rebuildView) {
+            m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
+        }
         qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: completed event-delta revision" << m_loadedRevision
                 << "published events" << m_publishedEventUids.size()
                 << "signal totals: eventRemoved" << m_pendingRevisionEventRemovedSignals
@@ -1216,10 +1238,16 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
                 << "dataReady events" << m_pendingRevisionDataReadyEvents;
         m_pendingRevision.clear();
         m_pendingPreviousRevision.clear();
+        m_pendingStaleCalendarIds.clear();
         m_receivedDeltaBatches.clear();
         m_pendingBatchCount = 0;
         m_pendingRevisionEventRemovedSignals = 0;
         m_pendingRevisionEventModifiedSignals = 0;
         m_pendingRevisionDataReadyEvents = 0;
+        if (rebuildView) {
+            // Add or remove the events of the calendars whose state changed.
+            // Events that stay visible were already updated by the deltas.
+            reconcileFromSnapshot(QStringLiteral("calendar state change"), false);
+        }
     }
 }

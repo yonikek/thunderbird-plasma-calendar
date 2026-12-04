@@ -89,16 +89,35 @@ function settlePendingAcks(error) {
   }
 }
 
-function disconnectNativePort() {
-  const port = nativePort;
-  nativePort = null;
-  if (port) {
-    try {
-      port.disconnect();
-    } catch (error) {
-      debugLog("warn", "could not disconnect native host:", error);
-    }
+// Called when the browser reports that the host closed the connection.
+function handleNativeDisconnect(port, reason) {
+  // Ignore a late event from a port that was already abandoned or replaced, so
+  // it cannot tear down the connection that superseded it.
+  if (nativePort !== port) {
+    return;
   }
+  nativePort = null;
+  settlePendingAcks(new Error(reason || "native host disconnected"));
+  debugLog("warn", "native host disconnected:", reason || "connection closed");
+  scheduleReconnect();
+}
+
+// Gives up on a host that is not answering. Calling port.disconnect() does not
+// fire that port's own onDisconnect event, so the reconnect has to be scheduled
+// here; otherwise the extension would stay disconnected until Thunderbird
+// restarts.
+function abandonNativePort(port, error) {
+  if (!port || nativePort !== port) {
+    return;
+  }
+  nativePort = null;
+  try {
+    port.disconnect();
+  } catch (disconnectError) {
+    debugLog("warn", "could not disconnect native host:", disconnectError);
+  }
+  settlePendingAcks(error);
+  scheduleReconnect();
 }
 
 function formatMiB(bytes) {
@@ -134,18 +153,21 @@ function sendNativeMessageAndWait(message) {
     return Promise.reject(error);
   }
 
+  const port = nativePort;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingAcks.delete(requestId);
-      reject(new Error(`native host did not acknowledge ${completeMessage.type} ${requestId} within ${NATIVE_ACK_TIMEOUT_MS} ms`));
+      const error = new Error(`native host did not acknowledge ${completeMessage.type} ${requestId} within ${NATIVE_ACK_TIMEOUT_MS} ms`);
+      reject(error);
       // A timed-out host may be stuck processing an earlier frame. Restart it
-      // rather than queueing more messages behind an unknown operation.
-      disconnectNativePort();
+      // rather than queueing more messages behind an unknown operation. Only
+      // the connection that timed out is abandoned.
+      abandonNativePort(port, error);
     }, NATIVE_ACK_TIMEOUT_MS);
     pendingAcks.set(requestId, { resolve, reject, timer, bytes, type: completeMessage.type });
 
     try {
-      nativePort.postMessage(completeMessage);
+      port.postMessage(completeMessage);
     } catch (error) {
       clearTimeout(timer);
       pendingAcks.delete(requestId);
@@ -610,13 +632,10 @@ function handleNativeMessage(message) {
     return;
   }
 
-  let requestId = message.requestId === undefined || message.requestId === null
+  // Every response echoes the request it answers; one without a request ID
+  // cannot be matched to anything.
+  const requestId = message.requestId === undefined || message.requestId === null
     ? null : String(message.requestId);
-  // Accept acknowledgements from older installed host versions, which did not
-  // echo requestId. There is only ever one snapshot in flight.
-  if (requestId === null && pendingAcks.size === 1) {
-    requestId = pendingAcks.keys().next().value;
-  }
   const pending = requestId === null ? null : pendingAcks.get(requestId);
   if (!pending) {
     debugLog("warn", "received an unmatched native-host response:", message);
@@ -649,14 +668,18 @@ function handleNativeMessage(message) {
 function connectNativeHost() {
   reconnectTimer = null;
   try {
-    nativePort = browser.runtime.connectNative(NATIVE_HOST);
-    nativePort.onMessage.addListener(handleNativeMessage);
-    nativePort.onDisconnect.addListener(() => {
+    const port = browser.runtime.connectNative(NATIVE_HOST);
+    nativePort = port;
+    port.onMessage.addListener(message => {
+      // A message that arrives late from an abandoned connection must not be
+      // applied to the connection that replaced it.
+      if (nativePort === port) {
+        handleNativeMessage(message);
+      }
+    });
+    port.onDisconnect.addListener(() => {
       const reason = browser.runtime.lastError && browser.runtime.lastError.message;
-      nativePort = null;
-      settlePendingAcks(new Error(reason || "native host disconnected"));
-      debugLog("warn", "native host disconnected:", reason || "connection closed");
-      scheduleReconnect();
+      handleNativeDisconnect(port, reason);
     });
     refreshCalendarCache();
   } catch (error) {

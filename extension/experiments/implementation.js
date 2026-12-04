@@ -35,6 +35,17 @@ var tbCalendarBridge = (() => {
   let activeGlobalBatchDepth = 0;
   const snapshotReads = new Set();
   const snapshotBatchConflicts = new Set();
+  // Counts the batches that have started, per calendar and for batches that
+  // cannot be attributed to one. A read compares the value it saw when it began
+  // with the value when it finished: a batch that started and ended entirely
+  // within the read leaves no other trace, yet the read may mix states from
+  // before and after the sync.
+  const batchGenerations = new Map();
+  let globalBatchGeneration = 0;
+
+  function batchGenerationOf(calendarId) {
+    return `${globalBatchGeneration}:${batchGenerations.get(calendarId) || 0}`;
+  }
 
   function isCalendarBatchActive(calendarId) {
     return activeGlobalBatchDepth > 0 || (activeCalendarBatchDepth.get(calendarId) || 0) > 0;
@@ -44,12 +55,14 @@ var tbCalendarBridge = (() => {
     const id = calendarIdOf(calendar);
     if (id === null) {
       activeGlobalBatchDepth++;
+      globalBatchGeneration++;
       for (const readingId of snapshotReads) {
         snapshotBatchConflicts.add(readingId);
       }
       return;
     }
     activeCalendarBatchDepth.set(id, (activeCalendarBatchDepth.get(id) || 0) + 1);
+    batchGenerations.set(id, (batchGenerations.get(id) || 0) + 1);
     if (snapshotReads.has(id) || activeGlobalBatchDepth > 0) {
       snapshotBatchConflicts.add(id);
     }
@@ -713,8 +726,10 @@ var tbCalendarBridge = (() => {
       onModifyItem(newItem, oldItem) { itemChanged("modify", newItem, oldItem); },
       onDeleteItem(item) { itemChanged("remove", null, item); },
       onError(calendar, code, message) {
+        // A provider error is a diagnostic, not a change to the calendar's items.
+        // Treating it as one would re-read the calendar and reset the retry
+        // budget every time a provider keeps reporting the same failure.
         debugError("calendar provider error", calendarIdOf(calendar) || "unknown calendar", code, message || "");
-        changed(calendar);
       },
       onPropertyChanged(calendar, name) {
         if (watched(name)) {
@@ -773,6 +788,7 @@ var tbCalendarBridge = (() => {
     liveObserverConfig = null;
     cache.clear();
     calendarVersions.clear();
+    batchGenerations.clear();
     globalVersion++;
   }
 
@@ -989,7 +1005,8 @@ var tbCalendarBridge = (() => {
               read: 0,
               cached: 0,
               failed: 0,
-              stale: 0
+              stale: 0,
+              overtaken: 0
             };
             const key = cacheKey(startIso, endIso, exportOptions);
             const liveCalendars = cal.manager.getCalendars();
@@ -1007,6 +1024,7 @@ var tbCalendarBridge = (() => {
                 }
                 const id = current.id;
                 const versionBefore = versionOf(id);
+                const batchGenerationBefore = batchGenerationOf(id);
                 const previous = cache.get(id);
 
                 try {
@@ -1048,12 +1066,29 @@ var tbCalendarBridge = (() => {
                     snapshotReads.delete(id);
                   }
 
-                  if (versionOf(id) !== versionBefore) {
-                    timing.stale++;
-                    const stale = staleEntry(current, previous && previous.key === key ? previous : null,
-                      "Calendar changed while it was being read; a follow-up refresh is pending.");
-                    stale.retryable = false;
-                    return stale;
+                  const overlappedBatch = batchGenerationOf(id) !== batchGenerationBefore || isCalendarBatchActive(id);
+                  if (overlappedBatch || versionOf(id) !== versionBefore) {
+                    if (overlappedBatch) {
+                      // A provider batch began during the read, whether or not it has
+                      // finished since. What was read may mix the states before and
+                      // after the sync, so it is not exported as fresh data. The end
+                      // of the batch has already requested a repair refresh.
+                      timing.stale++;
+                      const stale = staleEntry(current, previous && previous.key === key ? previous : null,
+                        "A provider batch overlapped the read; a follow-up refresh is pending.");
+                      stale.retryable = false;
+                      return stale;
+                    }
+                    // An ordinary change arrived while the calendar was being read.
+                    // The read completed, so export what it found as ordinary data.
+                    // It is not cached, so the next refresh reads the calendar again,
+                    // and the change itself has already requested one. It is
+                    // deliberately not marked stale: that would hide the whole
+                    // calendar for users who do not show stale events, and show it
+                    // again moments later.
+                    current.status = "ok";
+                    timing.overtaken++;
+                    return current;
                   }
 
                   current.status = "ok";
@@ -1071,10 +1106,14 @@ var tbCalendarBridge = (() => {
 
             const calendars = results.filter(Boolean);
             const liveIds = new Set(calendars.map(entry => entry.id));
-            for (const id of Array.from(cache.keys())) {
-              if (!liveIds.has(id)) {
-                cache.delete(id);
-                calendarVersions.delete(id);
+            // Forget everything kept for calendars that no longer exist. Each
+            // map is pruned by its own keys: a calendar can have a version or
+            // batch counter without ever having produced a cached read.
+            for (const tracked of [cache, calendarVersions, batchGenerations]) {
+              for (const id of Array.from(tracked.keys())) {
+                if (!liveIds.has(id)) {
+                  tracked.delete(id);
+                }
               }
             }
 
@@ -1083,10 +1122,12 @@ var tbCalendarBridge = (() => {
               const eventCount = calendars.reduce((count, entry) => count + entry.events.length, 0);
               debugInfo(
                 `read ${eventCount} events in ${timing.queries} queries from ${timing.read} calendars ` +
-                `(${timing.cached} cached, ${timing.failed} failed, ${timing.stale} stale); ` +
+                `(${timing.cached} cached, ${timing.failed} failed, ${timing.stale} stale, ${timing.overtaken} changed while read); ` +
                 `provider waits ${timing.providerMs} ms, queries ${timing.queryMs} ms, ` +
                 `serialising ${timing.serialiseMs} ms, ${stats.yields} yields, ` +
-                `longest measured synchronous slice ${stats.longestBlockMs} ms`
+                `longest measured synchronous slice ${stats.longestBlockMs} ms; ` +
+                `tracking ${cache.size} cached results, ${calendarVersions.size} versions, ` +
+                `${batchGenerations.size} batch counters`
               );
             }
 
