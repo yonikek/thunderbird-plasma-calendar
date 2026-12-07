@@ -32,7 +32,7 @@ const CalendarSettings = (() => {
     "enableDebugLogs"
   ]);
   const NUMERIC_KEYS = Object.freeze(Object.keys(LIMITS));
-  const STORAGE_KEYS = Object.freeze([...Object.keys(DEFAULTS), "logTiming", "truncateText"]);
+  const STORAGE_KEYS = Object.freeze(Object.keys(DEFAULTS));
 
   function clampNumber(value, key) {
     if (value === null || value === undefined || String(value).trim() === "") {
@@ -47,30 +47,19 @@ const CalendarSettings = (() => {
 
   function normalize(raw) {
     const source = raw || {};
-    // Migrate the old timing-only preference without losing the user's choice.
-    const debugValue = typeof source.enableDebugLogs === "boolean"
-      ? source.enableDebugLogs
-      : source.logTiming;
+    const flag = key => typeof source[key] === "boolean" ? source[key] : DEFAULTS[key];
 
     return {
       lookBehindDays: clampNumber(source.lookBehindDays, "lookBehindDays"),
       lookAheadDays: clampNumber(source.lookAheadDays, "lookAheadDays"),
-      exportDescriptions: typeof source.exportDescriptions === "boolean"
-        ? source.exportDescriptions : DEFAULTS.exportDescriptions,
-      exportLocations: typeof source.exportLocations === "boolean"
-        ? source.exportLocations : DEFAULTS.exportLocations,
-      // Migrate the former shared toggle independently, while allowing either
-      // new preference to be present without overwriting the other one.
-      truncateDescriptions: typeof source.truncateDescriptions === "boolean"
-        ? source.truncateDescriptions
-        : (typeof source.truncateText === "boolean" ? source.truncateText : DEFAULTS.truncateDescriptions),
-      truncateLocations: typeof source.truncateLocations === "boolean"
-        ? source.truncateLocations
-        : (typeof source.truncateText === "boolean" ? source.truncateText : DEFAULTS.truncateLocations),
+      exportDescriptions: flag("exportDescriptions"),
+      exportLocations: flag("exportLocations"),
+      truncateDescriptions: flag("truncateDescriptions"),
+      truncateLocations: flag("truncateLocations"),
       maxDescriptionChars: clampNumber(source.maxDescriptionChars, "maxDescriptionChars"),
       maxLocationChars: clampNumber(source.maxLocationChars, "maxLocationChars"),
       queryTimeoutSeconds: clampNumber(source.queryTimeoutSeconds, "queryTimeoutSeconds"),
-      enableDebugLogs: typeof debugValue === "boolean" ? debugValue : DEFAULTS.enableDebugLogs
+      enableDebugLogs: flag("enableDebugLogs")
     };
   }
 
@@ -86,12 +75,6 @@ const CalendarSettings = (() => {
   async function save(values) {
     const normalized = normalize(values);
     await browser.storage.local.set(normalized);
-    // Remove the previous key after the new preference has been persisted.
-    try {
-      await browser.storage.local.remove(["logTiming", "truncateText"]);
-    } catch (error) {
-      // Older storage implementations may not support remove; the new key wins.
-    }
     return normalized;
   }
 

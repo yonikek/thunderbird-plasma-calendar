@@ -11,8 +11,8 @@ const values = {
   lookAheadDays: 42,
   exportDescriptions: true,
   exportLocations: false,
-  logTiming: true,
-  truncateText: false,
+  truncateDescriptions: false,
+  enableDebugLogs: true,
   maxDescriptionChars: 4000,
   queryTimeoutSeconds: 1
 };
@@ -58,21 +58,19 @@ assert.doesNotMatch(optionsHtml, /Enabled by default to keep snapshots small/);
   assert.equal(settings.lookAheadDays, 42);
   assert.equal(settings.maxDescriptionChars, 1000, "description limit is clamped");
   assert.equal(settings.queryTimeoutSeconds, 5, "timeout is clamped");
-  assert.equal(settings.truncateDescriptions, false, "legacy shared truncation value migrates to descriptions");
-  assert.equal(settings.truncateLocations, false, "legacy shared truncation value migrates to locations");
-  assert.equal(settings.enableDebugLogs, true, "legacy logTiming value is migrated");
+  assert.equal(settings.truncateDescriptions, false, "a stored description truncation choice is kept");
+  assert.equal(settings.truncateLocations, false, "an absent location truncation choice uses the default");
+  assert.equal(settings.enableDebugLogs, true, "a stored debug choice is kept");
 
   await CalendarSettings.save({ ...settings, enableDebugLogs: false });
   assert.equal(values.enableDebugLogs, false);
-  assert.equal("logTiming" in values, false, "legacy debug preference is removed after migration");
-  assert.equal("truncateText" in values, false, "legacy truncation preference is removed after migration");
 
   const independentlySaved = await CalendarSettings.save({
     ...settings, truncateDescriptions: false, truncateLocations: true
   });
   assert.equal(independentlySaved.truncateDescriptions, false);
   assert.equal(independentlySaved.truncateLocations, true);
-  console.log("Settings tests passed: legacy migrations, independent truncation, defaults, clamping and save.");
+  console.log("Settings tests passed: independent truncation, defaults, clamping and save.");
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

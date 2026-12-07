@@ -28,7 +28,6 @@ def make_event(uid: str, title: str) -> dict:
 
 def snapshot(calendars: list[dict]) -> dict:
     return {
-        "schemaVersion": 1,
         "generatedAt": "2026-11-21T05:00:00.000Z",
         "rangeStart": "2026-05-01T00:00:00.000Z",
         "rangeEnd": "2027-11-01T00:00:00.000Z",

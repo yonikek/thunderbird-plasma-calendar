@@ -91,7 +91,6 @@ const browser = {
     setDebugLogging() {},
     async getSnapshot(start, end, options) {
       return {
-        schemaVersion: 1,
         generatedAt: new Date().toISOString(),
         rangeStart: start,
         rangeEnd: end,
@@ -153,7 +152,6 @@ vm.runInContext(
   assert.equal(initialSnapshotMessage.type, "snapshot");
   assert.equal(initialSnapshotMessage.debugLogs, true, "debug preference is passed to the native host");
   assert.equal(typeof initialSnapshotMessage.requestId, "string");
-  assert.equal(initialSnapshotMessage.snapshot.schemaVersion, 1);
   assert.equal(localChangeListeners.length, 1);
   assert.equal(bridgeChangeListeners.length, 1);
   assert.equal(bridgeItemChangeListeners.length, 1, "background script subscribes to direct calendar item changes");

@@ -39,8 +39,8 @@ int main(int argc, char **argv)
     const QString anchor = QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     const QString first = ThunderbirdCalendar::nextDeltaRevision(anchor, deltas);
     require(first.size() == 64, QStringLiteral("revision must be a 256-bit lowercase hexadecimal digest"));
-    require(first == QStringLiteral("8a03dcbf139d55c6d1c5274918a73fd810af79ecc49a04880beafcb355998ae5"),
-            QStringLiteral("revision must match the documented delta-chain-v1 test vector"));
+    require(first == QStringLiteral("ca8b6323162370919137accd6ad33c69571abbac0cdd5aa8fbda56f0685e9e1f"),
+            QStringLiteral("revision must match the documented delta-chain test vector"));
     require(ThunderbirdCalendar::isSha256Hex(first),
             QStringLiteral("revision must be a lowercase SHA-256 hexadecimal string"));
     require(!ThunderbirdCalendar::isSha256Hex(
@@ -73,7 +73,6 @@ int main(int argc, char **argv)
             QStringLiteral("revision must preserve delta-array ordering"));
 
     QJsonObject snapshot{
-        {QStringLiteral("schemaVersion"), 1},
         {QStringLiteral("generatedAt"), QStringLiteral("2026-11-23T10:00:00.000Z")},
         {QStringLiteral("rangeStart"), QStringLiteral("2026-01-01T00:00:00.000Z")},
         {QStringLiteral("rangeEnd"), QStringLiteral("2027-01-01T00:00:00.000Z")},
@@ -81,7 +80,6 @@ int main(int argc, char **argv)
     };
     const QString snapshotRevision = ThunderbirdCalendar::snapshotContentRevision(snapshot);
     snapshot.insert(QStringLiteral("contentRevision"), first);
-    snapshot.insert(QStringLiteral("revisionAlgorithm"), QLatin1String(ThunderbirdCalendar::DeltaRevisionAlgorithm));
     snapshot.insert(QStringLiteral("snapshotDigest"), snapshotRevision);
     const QString checkpoint = ThunderbirdCalendar::snapshotRevisionCheckpoint(snapshotRevision, first);
     snapshot.insert(QStringLiteral("revisionCheckpoint"), checkpoint);
@@ -103,8 +101,6 @@ int main(int argc, char **argv)
     changedSnapshot.insert(QStringLiteral("calendars"), changedCalendars);
     require(ThunderbirdCalendar::snapshotContentRevision(changedSnapshot) != snapshotRevision,
             QStringLiteral("snapshot digest must change when calendar content changes"));
-    require(ThunderbirdCalendar::usesDeltaRevisionChain(snapshot),
-            QStringLiteral("chain snapshot metadata must be recognised"));
 
     std::cout << "Revision-chain tests passed: deterministic delta revisions, previous-revision chaining,"
                  " payload sensitivity, order sensitivity, snapshot metadata exclusion, content sensitivity,"
