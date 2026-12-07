@@ -23,7 +23,7 @@ def main() -> int:
         "type": "snapshot",
         "requestId": "native-host-timing-test",
         "debugLogs": True,
-        "snapshot": {"schemaVersion": 1, "calendars": []},
+        "snapshot": {"calendars": []},
     }
     payload = json.dumps(request, separators=(",", ":")).encode("utf-8")
     frame = struct.pack("<I", len(payload)) + payload

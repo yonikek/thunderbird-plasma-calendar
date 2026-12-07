@@ -699,7 +699,7 @@ browser.storage.onChanged.addListener((changes, area) => {
     debugLogsEnabled = changes.enableDebugLogs.newValue === true;
     browser.tbCalendarBridge.setDebugLogging(debugLogsEnabled);
   }
-  if (Object.keys(changes).some(key => key in CalendarSettings.DEFAULTS || key === "logTiming")) {
+  if (Object.keys(changes).some(key => key in CalendarSettings.DEFAULTS)) {
     requestRefresh();
   }
 });

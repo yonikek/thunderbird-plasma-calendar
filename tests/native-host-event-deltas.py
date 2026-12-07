@@ -133,19 +133,19 @@ def queued_diagnostics(lines: "queue.Queue[str]") -> str:
 
 def snapshot_checkpoint(snapshot_digest: str, revision: str) -> str:
     payload = (
-        b"thunderbird-plasma-calendar:snapshot-checkpoint:v1\n"
+        b"thunderbird-plasma-calendar:snapshot-checkpoint\n"
         + snapshot_digest.encode("ascii") + b"\n" + revision.encode("ascii")
     )
     return hashlib.sha256(payload).hexdigest()
 
 
 def delta_revision(previous_revision: str, deltas: list[dict]) -> str:
-    """Independent reference implementation of the v2 journal hash chain."""
+    """Independent reference implementation of the journal hash chain."""
     compact_deltas = json.dumps(
         deltas, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
     payload = (
-        b"thunderbird-plasma-calendar:delta-chain:v1\n"
+        b"thunderbird-plasma-calendar:delta-chain\n"
         + previous_revision.encode("ascii")
         + b"\n"
         + compact_deltas
@@ -170,7 +170,6 @@ def make_event(uid: str, title: str, start: str = "2026-11-21T09:00:00.000Z",
 
 def make_snapshot(events: list[dict]) -> dict:
     return {
-        "schemaVersion": 1,
         "generatedAt": "2026-11-21T05:00:00.000Z",
         "rangeStart": "2026-05-01T00:00:00.000Z",
         "rangeEnd": "2027-11-01T00:00:00.000Z",
@@ -278,14 +277,12 @@ def inside_test(host_path: Path) -> int:
             initial_stored = json.loads(cache_file.read_text(encoding="utf-8"))
             initial_revision = initial_stored["contentRevision"]
             assert response.get("revision") == initial_revision, response
-            assert initial_stored["revisionAlgorithm"] == "delta-chain-v1", initial_stored
             assert initial_stored["snapshotDigest"] == initial_revision, initial_stored
             assert initial_stored["revisionCheckpoint"] == snapshot_checkpoint(
                 initial_stored["snapshotDigest"], initial_revision
             ), initial_stored
             initial_journal = cache_file.with_name("events.journal").read_text(encoding="utf-8").splitlines()
             assert len(initial_journal) == 1, initial_journal
-            assert json.loads(initial_journal[0])["schemaVersion"] == 2, initial_journal
 
             # The native host owns one per-user cache lock. A second Thunderbird
             # profile/process must be rejected rather than sharing the same
@@ -334,7 +331,6 @@ def inside_test(host_path: Path) -> int:
             if payload is None:
                 raise AssertionError("changed snapshot did not emit EventsDelta")
             envelope = json.loads(payload)
-            assert envelope.get("schemaVersion") == 1, envelope
             deltas = envelope.get("deltas", [])
             operations = {(delta.get("operation"), delta.get("event", {}).get("uid")): delta
                           for delta in deltas}
@@ -568,10 +564,8 @@ def inside_test(host_path: Path) -> int:
             assert len(journal_lines) == 2, journal_lines
             journal_header, journal_record = map(json.loads, journal_lines)
             assert journal_header["type"] == "header", journal_header
-            assert journal_header["schemaVersion"] == 2, journal_header
             assert journal_header["baseRevision"] == batches[0]["revision"], journal_header
             assert journal_record["previousRevision"] == batches[0]["revision"], journal_record
-            assert journal_record["schemaVersion"] == 2, journal_record
             assert journal_record["revision"] == direct_revision, journal_record
             assert len(journal_record["deltas"]) == 5, journal_record
             assert direct_revision == delta_revision(
@@ -592,7 +586,7 @@ def inside_test(host_path: Path) -> int:
             # written. The incomplete, unacknowledged tail must be discarded
             # while all preceding fsync'd records remain replayable.
             with journal_file.open("ab") as journal_stream:
-                journal_stream.write(b'{"type":"delta","schemaVersion":2,"torn":')
+                journal_stream.write(b'{"type":"delta","torn":')
                 journal_stream.flush()
 
             host = subprocess.Popen(
@@ -641,7 +635,6 @@ def inside_test(host_path: Path) -> int:
                 direct_revision, recovery_record["deltas"]
             ), (replay_revision, recovery_record)
             assert recovery_record["type"] == "delta", recovery_record
-            assert recovery_record["schemaVersion"] == 2, recovery_record
             assert len(recovery_record["deltas"]) == 1, recovery_record
             assert recovery_record["deltas"][0]["operation"] == "modify", recovery_record
             assert recovery_record["deltas"][0]["event"]["uid"] == "test-calendar:direct-new:", recovery_record
@@ -699,16 +692,14 @@ def inside_test(host_path: Path) -> int:
             compacted_journal_lines = journal_file.read_text(encoding="utf-8").splitlines()
             assert len(compacted_journal_lines) == 1, compacted_journal_lines
             compacted_header = json.loads(compacted_journal_lines[0])
-            assert compacted_header["schemaVersion"] == 2, compacted_header
             assert compacted_header["baseRevision"] == compacted_stored["contentRevision"], compacted_header
-            assert compacted_stored["revisionAlgorithm"] == "delta-chain-v1", compacted_stored
             assert len(compacted_stored["snapshotDigest"]) == 64, compacted_stored
             assert compacted_stored["revisionCheckpoint"] == snapshot_checkpoint(
                 compacted_stored["snapshotDigest"], compacted_stored["contentRevision"]
             ), compacted_stored
 
             # Restart after compaction and append another delta. This verifies
-            # that the compacted snapshot digest anchors the v2 revision chain
+            # that the compacted snapshot digest anchors the revision chain
             # and that a new process continues the same revision sequence.
             host.stdin.close()
             host.wait(timeout=5)
@@ -736,9 +727,7 @@ def inside_test(host_path: Path) -> int:
             assert post_compaction_timing.get("contentHashMs", 1e9) < 100.0, post_compaction_timing
             post_compaction_lines = journal_file.read_text(encoding="utf-8").splitlines()
             assert len(post_compaction_lines) == 2, post_compaction_lines
-            assert json.loads(post_compaction_lines[0])["schemaVersion"] == 2, post_compaction_lines
             post_compaction_record = json.loads(post_compaction_lines[1])
-            assert post_compaction_record["schemaVersion"] == 2, post_compaction_record
             assert post_compaction_response["revision"] == delta_revision(
                 compacted_stored["contentRevision"], post_compaction_record["deltas"]
             ), post_compaction_record
@@ -763,85 +752,62 @@ def inside_test(host_path: Path) -> int:
                 raise AssertionError(f"native host exited with {host.returncode}: "
                                      f"{queued_diagnostics(host_stderr_lines)}")
 
-            # Seed an old v1 snapshot and header, then verify the first direct
-            # update is preceded by a safe full-snapshot migration to v2.
-            legacy_cache_home = Path(cache_home) / "legacy-cache-home"
-            legacy_cache_home.mkdir()
-            legacy_runtime = legacy_cache_home / "runtime"
-            legacy_runtime.mkdir(mode=0o700)
-            legacy_cache_dir = legacy_cache_home / "plasma-thunderbird-calendar"
-            legacy_cache_dir.mkdir(mode=0o700)
-            legacy_snapshot = make_snapshot([make_event("legacy-calendar:event:", "Before upgrade")])
-            digest_input = {
-                key: value for key, value in legacy_snapshot.items()
-                if key not in ("generatedAt", "rangeStart", "rangeEnd", "contentRevision",
-                               "revisionAlgorithm", "snapshotDigest")
-            }
-            legacy_revision = hashlib.sha256(json.dumps(
-                digest_input, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-            ).encode("utf-8")).hexdigest()
-            legacy_snapshot["contentRevision"] = legacy_revision
-            (legacy_cache_dir / "events.json").write_text(
-                json.dumps(legacy_snapshot, sort_keys=True, separators=(",", ":")), encoding="utf-8"
-            )
-            (legacy_cache_dir / "events.journal").write_text(
-                json.dumps({"type": "header", "schemaVersion": 1, "baseRevision": legacy_revision},
-                           sort_keys=True, separators=(",", ":")) + "\n",
-                encoding="utf-8",
-            )
-            legacy_env = env.copy()
-            legacy_env["XDG_CACHE_HOME"] = str(legacy_cache_home)
-            legacy_env["XDG_RUNTIME_DIR"] = str(legacy_runtime)
-            legacy_host = subprocess.Popen(
+            # Seed a cache with the host itself (a full snapshot followed by a
+            # direct change) so that the tamper checks below have a snapshot and
+            # a journal to modify.
+            seeded_cache_home = Path(cache_home) / "seeded-cache-home"
+            seeded_cache_home.mkdir()
+            seeded_runtime = seeded_cache_home / "runtime"
+            seeded_runtime.mkdir(mode=0o700)
+            seeded_cache_dir = seeded_cache_home / "plasma-thunderbird-calendar"
+            seeded_env = env.copy()
+            seeded_env["XDG_CACHE_HOME"] = str(seeded_cache_home)
+            seeded_env["XDG_RUNTIME_DIR"] = str(seeded_runtime)
+            seeded_host = subprocess.Popen(
                 [str(host_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, env=legacy_env,
+                stderr=subprocess.PIPE, env=seeded_env,
             )
-            legacy_stderr = queue.Queue()
-            legacy_reader = threading.Thread(
-                target=read_binary_lines, args=(legacy_host.stderr, legacy_stderr), daemon=True
+            seeded_stderr = queue.Queue()
+            seeded_reader = threading.Thread(
+                target=read_binary_lines, args=(seeded_host.stderr, seeded_stderr), daemon=True
             )
-            legacy_reader.start()
-            legacy_response = send_request(legacy_host, {
-                "type": "eventChanges", "requestId": "legacy-v1-migration", "debugLogs": True,
+            seeded_reader.start()
+            seeded_response = send_request(seeded_host, {
+                "type": "snapshot", "requestId": "seed-snapshot", "debugLogs": False,
+                "snapshot": make_snapshot([make_event("seeded-calendar:event:", "Before direct update")]),
+            })
+            assert seeded_response.get("ok") is True, seeded_response
+            seeded_response = send_request(seeded_host, {
+                "type": "eventChanges", "requestId": "seed-change", "debugLogs": False,
                 "changes": [{
                     "operation": "modify", "calendarId": "test-calendar",
-                    "event": make_event("legacy-calendar:event:", "After upgrade"),
+                    "event": make_event("seeded-calendar:event:", "After direct update"),
                 }],
             })
-            assert legacy_response.get("ok") is True, legacy_response
-            legacy_journal_lines = (legacy_cache_dir / "events.journal").read_text(encoding="utf-8").splitlines()
-            assert len(legacy_journal_lines) == 2, legacy_journal_lines
-            migrated_header, migrated_record = map(json.loads, legacy_journal_lines)
-            assert migrated_header["schemaVersion"] == 2, migrated_header
-            assert migrated_header["baseRevision"] == legacy_revision, migrated_header
-            assert migrated_record["schemaVersion"] == 2, migrated_record
-            migrated_snapshot = json.loads((legacy_cache_dir / "events.json").read_text(encoding="utf-8"))
-            assert migrated_snapshot["revisionAlgorithm"] == "delta-chain-v1", migrated_snapshot
-            assert migrated_snapshot["snapshotDigest"] == legacy_revision, migrated_snapshot
-            assert migrated_snapshot["revisionCheckpoint"] == snapshot_checkpoint(
-                migrated_snapshot["snapshotDigest"], migrated_snapshot["contentRevision"]
-            ), migrated_snapshot
-            legacy_host.stdin.close()
-            legacy_host.wait(timeout=5)
-            if legacy_host.returncode != 0:
-                raise AssertionError(f"legacy migration host exited with {legacy_host.returncode}: "
-                                     f"{queued_diagnostics(legacy_stderr)}")
+            assert seeded_response.get("ok") is True, seeded_response
+            seeded_journal_lines = (seeded_cache_dir / "events.journal").read_text(encoding="utf-8").splitlines()
+            assert len(seeded_journal_lines) == 2, seeded_journal_lines
+            seeded_host.stdin.close()
+            seeded_host.wait(timeout=5)
+            if seeded_host.returncode != 0:
+                raise AssertionError(f"seeding host exited with {seeded_host.returncode}: "
+                                     f"{queued_diagnostics(seeded_stderr)}")
 
             # The snapshot checkpoint binds the content digest to the current
             # chain tip after compaction. Corrupting only the chain-tip metadata
             # must fail recovery rather than silently discarding acknowledged
             # journal records and continuing from an unverified revision.
             tampered_snapshot = json.loads(
-                (legacy_cache_dir / "events.json").read_text(encoding="utf-8")
+                (seeded_cache_dir / "events.json").read_text(encoding="utf-8")
             )
             tampered_snapshot["contentRevision"] = "0" * 64
-            (legacy_cache_dir / "events.json").write_text(
+            (seeded_cache_dir / "events.json").write_text(
                 json.dumps(tampered_snapshot, sort_keys=True, separators=(",", ":")),
                 encoding="utf-8",
             )
             corrupt_host = subprocess.Popen(
                 [str(host_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, env=legacy_env,
+                stderr=subprocess.PIPE, env=seeded_env,
             )
             corrupt_stderr = queue.Queue()
             corrupt_reader = threading.Thread(
@@ -853,7 +819,7 @@ def inside_test(host_path: Path) -> int:
                     "type": "eventChanges", "requestId": "corrupt-revision-checkpoint",
                     "debugLogs": False, "changes": [{
                         "operation": "modify", "calendarId": "test-calendar",
-                        "event": make_event("legacy-calendar:event:", "Must not be applied"),
+                        "event": make_event("seeded-calendar:event:", "Must not be applied"),
                     }],
                 })
                 assert corrupt_response.get("ok") is False, corrupt_response
@@ -960,8 +926,8 @@ def inside_test(host_path: Path) -> int:
             print("- Incomplete journal tail was discarded before the post-recovery update was appended as a second valid record")
             print("- Matching full snapshots were recognised as unchanged after journal replay")
             print("- 128 direct update records triggered atomic snapshot compaction and journal reset")
-            print("- Version-2 incremental revision chains survived compaction and process restart")
-            print("- Legacy version-1 journals were migrated before the next direct update")
+            print("- Incremental revision chains survived compaction and process restart")
+            
             print("- Corrupted post-compaction revision checkpoints requested a full snapshot")
             print("- Direct updates on a 50,000-event / ~21 MiB snapshot used bounded delta-only hash time")
             print("- Independent Python reference hashing matched revisions written by the native host")
