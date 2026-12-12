@@ -46,10 +46,6 @@
                 "type": "boolean",
                 "optional": true
               },
-              "truncateText": {
-                "type": "boolean",
-                "optional": true
-              },
               "maxDescriptionChars": {
                 "type": "integer",
                 "optional": true

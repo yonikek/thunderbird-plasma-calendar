@@ -211,6 +211,14 @@ bool applyJournalDeltas(QJsonObject *snapshot, const QJsonArray &deltas, QString
 
 bool replayJournal(QJsonObject *snapshot, QString *error)
 {
+    const QString baseRevision = snapshot->value(QStringLiteral("contentRevision")).toString();
+    const QString baseContentDigest = QString::fromLatin1(contentDigest(*snapshot));
+    if (baseRevision.isEmpty()
+        || !ThunderbirdCalendar::snapshotRevisionCheckpointMatches(*snapshot, baseContentDigest)) {
+        *error = QStringLiteral("base snapshot content or revision checkpoint is invalid");
+        return false;
+    }
+
     const QString path = journalPath();
     if (!QFile::exists(path)) {
         return true;
@@ -239,50 +247,19 @@ bool replayJournal(QJsonObject *snapshot, QString *error)
         return false;
     }
     const QJsonObject header = headerDocument.object();
-    const int headerSchemaVersion = header.value(QStringLiteral("schemaVersion")).toInt(-1);
     if (header.value(QStringLiteral("type")).toString() != QStringLiteral("header")
-        || (headerSchemaVersion != 1
-            && headerSchemaVersion != ThunderbirdCalendar::DeltaJournalSchemaVersion)
         || !header.value(QStringLiteral("baseRevision")).isString()) {
-        *error = QStringLiteral("event journal header has an unsupported schema");
+        *error = QStringLiteral("event journal header is invalid");
         return false;
     }
 
-    const QString storedBaseRevision = snapshot->value(QStringLiteral("contentRevision")).toString();
-    const QString baseContentDigest = QString::fromLatin1(contentDigest(*snapshot));
-    const bool chainSnapshot = ThunderbirdCalendar::usesDeltaRevisionChain(*snapshot);
-    QString baseRevision = storedBaseRevision;
-    if (chainSnapshot) {
-        if (storedBaseRevision.isEmpty()
-            || !ThunderbirdCalendar::snapshotRevisionCheckpointMatches(*snapshot, baseContentDigest)) {
-            *error = QStringLiteral("base snapshot content or revision checkpoint is invalid");
-            return false;
-        }
-    } else {
-        if (!storedBaseRevision.isEmpty() && storedBaseRevision != baseContentDigest) {
-            *error = QStringLiteral("base snapshot does not match its stored content revision");
-            return false;
-        }
-        baseRevision = baseContentDigest;
-        snapshot->insert(QStringLiteral("contentRevision"), baseRevision);
-    }
-    if (header.value(QStringLiteral("baseRevision")).toString() != baseRevision
-        || (chainSnapshot && headerSchemaVersion != ThunderbirdCalendar::DeltaJournalSchemaVersion)) {
+    if (header.value(QStringLiteral("baseRevision")).toString() != baseRevision) {
         // A full snapshot is committed before the journal header is reset.
-        // If a crash occurs between those operations, the newer snapshot wins.
+        // If a crash occurs between those operations, the newer snapshot wins,
+        // whatever the format of the journal it supersedes.
         return true;
     }
 
-    if (headerSchemaVersion == ThunderbirdCalendar::DeltaJournalSchemaVersion && !chainSnapshot) {
-        // A legacy snapshot may have an empty v2 journal header if the host was
-        // upgraded but no direct update has yet triggered snapshot migration.
-        snapshot->insert(QStringLiteral("revisionAlgorithm"),
-                         QLatin1String(ThunderbirdCalendar::DeltaRevisionAlgorithm));
-        snapshot->insert(QStringLiteral("snapshotDigest"), baseContentDigest);
-        snapshot->insert(QStringLiteral("revisionCheckpoint"),
-                         ThunderbirdCalendar::snapshotRevisionCheckpoint(baseContentDigest, baseRevision));
-    }
-    snapshot->insert(QStringLiteral("contentRevision"), baseRevision);
     QString currentRevision = baseRevision;
     qsizetype offset = headerEnd + 1;
     while (offset < contents.size()) {
@@ -303,14 +280,12 @@ bool replayJournal(QJsonObject *snapshot, QString *error)
         const QString revision = record.value(QStringLiteral("revision")).toString();
         const QJsonValue deltas = record.value(QStringLiteral("deltas"));
         if (record.value(QStringLiteral("type")).toString() != QStringLiteral("delta")
-            || record.value(QStringLiteral("schemaVersion")).toInt(-1) != headerSchemaVersion
             || previousRevision != currentRevision || revision.isEmpty() || !deltas.isArray()
             || record.value(QStringLiteral("checksum")).toString().toLatin1() != journalRecordChecksum(record)) {
             *error = QStringLiteral("event journal revision chain or checksum is invalid");
             return false;
         }
-        if (headerSchemaVersion == ThunderbirdCalendar::DeltaJournalSchemaVersion
-            && revision != ThunderbirdCalendar::nextDeltaRevision(currentRevision, deltas.toArray())) {
+        if (revision != ThunderbirdCalendar::nextDeltaRevision(currentRevision, deltas.toArray())) {
             *error = QStringLiteral("event journal delta revision is invalid");
             return false;
         }
@@ -328,13 +303,6 @@ bool replayJournal(QJsonObject *snapshot, QString *error)
         offset = lineEnd + 1;
     }
 
-    if (headerSchemaVersion == 1) {
-        const QString actualRevision = QString::fromLatin1(contentDigest(*snapshot));
-        if (actualRevision != currentRevision) {
-            *error = QStringLiteral("replayed event journal does not match its final content revision");
-            return false;
-        }
-    }
     return true;
 }
 
@@ -459,19 +427,16 @@ QJsonObject readSnapshot(QString *error = nullptr)
         if (error) {
             *error = journalError;
         }
-        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: refusing to use a snapshot with an invalid event journal:" << journalError;
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: refusing to use an invalid snapshot or event journal:" << journalError;
         return {};
     }
     return snapshot;
 }
 
-QString revisionForSnapshot(QJsonObject snapshot)
+// readSnapshot() only returns snapshots that carry their revision.
+QString revisionForSnapshot(const QJsonObject &snapshot)
 {
-    const QString revision = snapshot.value(QStringLiteral("contentRevision")).toString();
-    if (!revision.isEmpty()) {
-        return revision;
-    }
-    return ThunderbirdCalendar::snapshotContentRevision(snapshot);
+    return snapshot.value(QStringLiteral("contentRevision")).toString();
 }
 
 QMultiHash<QDate, CalendarEvents::EventData> eventsForCalendars(
@@ -1023,9 +988,6 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         return;
     }
     const QJsonObject envelope = document.object();
-    if (envelope.value(QStringLiteral("schemaVersion")).toInt() != 1) {
-        return;
-    }
     const QString previousRevision = envelope.value(QStringLiteral("previousRevision")).toString();
     const QString revision = envelope.value(QStringLiteral("revision")).toString();
     const int batchIndex = envelope.value(QStringLiteral("batchIndex")).toInt(-1);

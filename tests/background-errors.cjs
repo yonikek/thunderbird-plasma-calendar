@@ -88,7 +88,6 @@ const browser = {
     async getSnapshot(start, end, options) {
       snapshotOptions.push({ ...options });
       return {
-        schemaVersion: 1,
         generatedAt: new Date().toISOString(),
         rangeStart: start,
         rangeEnd: end,

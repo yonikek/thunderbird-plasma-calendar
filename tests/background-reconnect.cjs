@@ -79,7 +79,7 @@ const context = {
       onItemChanges: { addListener() {} },
       setDebugLogging() {},
       async getSnapshot(start, end) {
-        return { schemaVersion: 1, generatedAt: new Date().toISOString(), rangeStart: start, rangeEnd: end, calendars: [] };
+        return { generatedAt: new Date().toISOString(), rangeStart: start, rangeEnd: end, calendars: [] };
       }
     }
   },
