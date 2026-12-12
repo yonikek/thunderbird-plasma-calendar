@@ -55,7 +55,7 @@ The extension performs a full snapshot when it starts, when recovery is needed, 
 
 For ordinary changes, Thunderbird's `onAddItem`, `onModifyItem` and `onDeleteItem` observer callbacks send incremental updates. The extension coalesces changes by calendar ID and event UID. The native host appends a checksummed journal record and synchronises it to disk before acknowledging the update or notifying Plasma.
 
-The journal uses a versioned SHA-256 revision chain, so an individual update does not require the entire calendar snapshot to be serialised and hashed. The host and Plasma plugin independently verify journal records during recovery. The journal is compacted into the snapshot after 128 records or 1 MiB. Legacy version-1 journals remain readable and are migrated by the native host before the next direct update.
+The journal uses a domain-separated SHA-256 revision chain, so an individual update does not require the entire calendar snapshot to be serialised and hashed. The host and Plasma plugin independently verify journal records during recovery. The journal is compacted into the snapshot after 128 records or 1 MiB. The project is pre-release and makes no effort to stay compatible between versions: build and install the extension, native host and plugin together. If the cache ever looks wrong after an update, delete `~/.cache/plasma-thunderbird-calendar`; it is rebuilt from Thunderbird. Every request to the native host needs a non-empty string `requestId`.
 
 The native host is started by Thunderbird through native messaging; it is not a background daemon. Plasma can reconstruct the latest event state from the snapshot and journal while Thunderbird is closed. A per-user lock permits only one active Thunderbird profile to use the integration at a time.
 
@@ -230,7 +230,7 @@ The extension options page controls the export window. **Show advanced settings*
 - **Calendar query timeout:** 60 seconds per 30-day query by default; configurable from 5 to 300 seconds.
 - **Debug logging:** off by default. When enabled, refresh and native-host timings are written to Thunderbird's Error Console (Ctrl+Shift+J).
 
-Settings save automatically. Numeric values are clamped to their supported ranges. Older shared text-truncation and timing preferences are migrated to the current independent settings.
+Settings save automatically. Numeric values are clamped to their supported ranges.
 
 ### Plasma calendar settings
 
@@ -272,7 +272,7 @@ node tests/background-reconnect.cjs
 node tests/native-message-limit.cjs
 ```
 
-They cover reconnecting after an unresponsive native host, settings migration and clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries.
+They cover reconnecting after an unresponsive native host, settings clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries.
 
 ### C++ and native-host tests
 
@@ -292,6 +292,7 @@ After building the native host, run the frame-size and timing tests:
 python3 tests/native-host-limit.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-timing.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-stale-calendars.py ./build/bin/thunderbird-calendar-native-host
+python3 tests/native-host-journal-header.py ./build/bin/thunderbird-calendar-native-host
 ```
 
 The D-Bus event-delta integration test requires `dbus-run-session`, `dbus-monitor` and `dbus-send`:
@@ -300,7 +301,7 @@ The D-Bus event-delta integration test requires `dbus-run-session`, `dbus-monito
 python3 tests/native-host-event-deltas.py ./build/bin/thunderbird-calendar-native-host
 ```
 
-It exercises snapshot notification, the stale-calendar list in every delta batch, the single-profile lock, snapshot diffing, direct add/modify/remove changes, date moves, batching, journal replay, interrupted appends, compaction, restart recovery, legacy journal migration and missing-calendar recovery. It also verifies revision-chain hashes and snapshot checkpoints against an independent Python implementation, and includes a 50,000-event performance fixture.
+It exercises snapshot notification, the stale-calendar list in every delta batch, the single-profile lock, snapshot diffing, direct add/modify/remove changes, date moves, batching, journal replay, interrupted appends, compaction, restart recovery, a journal of an older snapshot being superseded, journals without a valid header, and missing-calendar recovery. It also verifies revision-chain hashes and snapshot checkpoints against an independent Python implementation, and includes a 50,000-event performance fixture.
 
 ### Live integration check
 

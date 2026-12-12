@@ -971,16 +971,8 @@ var tbCalendarBridge = (() => {
             const exportOptions = {
               includeDescriptions: !options || options.includeDescriptions !== false,
               includeLocations: Boolean(options && options.includeLocations === true),
-              // Preserve compatibility with callers using the former shared
-              // switch; the two new settings otherwise operate independently.
-              truncateDescriptions: options && typeof options.truncateDescriptions === "boolean"
-                ? options.truncateDescriptions
-                : (!options || options.truncateText !== false),
-              truncateLocations: options && typeof options.truncateLocations === "boolean"
-                ? options.truncateLocations
-                : (options && typeof options.truncateText === "boolean"
-                  ? options.truncateText
-                  : false),
+              truncateDescriptions: !options || options.truncateDescriptions !== false,
+              truncateLocations: Boolean(options && options.truncateLocations === true),
               maxDescriptionChars: Math.min(1000, Math.max(1, Number(options && options.maxDescriptionChars) || 300)),
               maxLocationChars: Math.min(1000, Math.max(1, Number(options && options.maxLocationChars) || 200)),
               queryTimeoutSeconds: Math.min(300, Math.max(5,
@@ -1132,7 +1124,6 @@ var tbCalendarBridge = (() => {
             }
 
             return {
-              schemaVersion: 1,
               generatedAt: new Date().toISOString(),
               rangeStart: startIso,
               rangeEnd: endIso,

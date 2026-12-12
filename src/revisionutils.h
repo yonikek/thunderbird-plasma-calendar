@@ -9,12 +9,10 @@
 
 namespace ThunderbirdCalendar
 {
-// Version 2 journal revisions are a hash chain. A full snapshot digest anchors
+// Journal revisions are a hash chain. A full snapshot digest anchors
 // the chain; each later revision hashes only the previous revision and the
 // compact JSON delta array. The domain separator prevents this digest from
 // being confused with a snapshot-content digest or journal-record checksum.
-inline constexpr auto DeltaRevisionAlgorithm = "delta-chain-v1";
-inline constexpr int DeltaJournalSchemaVersion = 2;
 
 inline QByteArray snapshotContentDigest(QJsonObject snapshot)
 {
@@ -22,7 +20,6 @@ inline QByteArray snapshotContentDigest(QJsonObject snapshot)
     snapshot.remove(QStringLiteral("rangeStart"));
     snapshot.remove(QStringLiteral("rangeEnd"));
     snapshot.remove(QStringLiteral("contentRevision"));
-    snapshot.remove(QStringLiteral("revisionAlgorithm"));
     snapshot.remove(QStringLiteral("snapshotDigest"));
     snapshot.remove(QStringLiteral("revisionCheckpoint"));
     return QCryptographicHash::hash(
@@ -36,7 +33,7 @@ inline QString snapshotContentRevision(const QJsonObject &snapshot)
 
 inline QString nextDeltaRevision(const QString &previousRevision, const QJsonArray &deltas)
 {
-    QByteArray input = QByteArrayLiteral("thunderbird-plasma-calendar:delta-chain:v1\n");
+    QByteArray input = QByteArrayLiteral("thunderbird-plasma-calendar:delta-chain\n");
     input += previousRevision.toLatin1();
     input += '\n';
     input += QJsonDocument(deltas).toJson(QJsonDocument::Compact);
@@ -59,7 +56,7 @@ inline bool isSha256Hex(const QString &value)
 
 inline QString snapshotRevisionCheckpoint(const QString &snapshotDigest, const QString &revision)
 {
-    QByteArray input = QByteArrayLiteral("thunderbird-plasma-calendar:snapshot-checkpoint:v1\n");
+    QByteArray input = QByteArrayLiteral("thunderbird-plasma-calendar:snapshot-checkpoint\n");
     input += snapshotDigest.toLatin1();
     input += '\n';
     input += revision.toLatin1();
@@ -74,12 +71,6 @@ inline bool snapshotRevisionCheckpointMatches(const QJsonObject &snapshot, const
         && isSha256Hex(revision)
         && snapshot.value(QStringLiteral("revisionCheckpoint")).toString()
             == snapshotRevisionCheckpoint(storedSnapshotDigest, revision);
-}
-
-inline bool usesDeltaRevisionChain(const QJsonObject &snapshot)
-{
-    return snapshot.value(QStringLiteral("revisionAlgorithm")).toString()
-        == QLatin1String(DeltaRevisionAlgorithm);
 }
 
 } // namespace ThunderbirdCalendar

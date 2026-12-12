@@ -41,6 +41,7 @@ namespace
 QString cacheDirectory;
 int warningsAboutRecovery = 0;
 int warningsAboutEnvelope = 0;
+int warningsAboutInvalidSnapshot = 0;
 
 void require(bool condition, const QString &message)
 {
@@ -60,6 +61,9 @@ void countingMessageHandler(QtMsgType type, const QMessageLogContext &, const QS
     }
     if (message.contains(QStringLiteral("staleCalendarIds"))) {
         ++warningsAboutEnvelope;
+    }
+    if (message.contains(QStringLiteral("refusing to use an invalid snapshot"))) {
+        ++warningsAboutInvalidSnapshot;
     }
 }
 
@@ -133,7 +137,6 @@ QJsonObject snapshotJson(const QList<Calendar> &calendars)
         array.append(entry);
     }
     return {
-        {QStringLiteral("schemaVersion"), 1},
         {QStringLiteral("generatedAt"), QStringLiteral("2026-11-20T05:00:00.000Z")},
         {QStringLiteral("rangeStart"), QStringLiteral("2026-05-01T00:00:00.000Z")},
         {QStringLiteral("rangeEnd"), QStringLiteral("2027-11-01T00:00:00.000Z")},
@@ -141,14 +144,19 @@ QJsonObject snapshotJson(const QList<Calendar> &calendars)
     };
 }
 
-// Writes the snapshot the provider reads and returns the revision it derives.
-QString writeSnapshot(const QJsonObject &snapshot)
+// Writes the snapshot the provider reads, with the revision metadata that the
+// native host writes, and returns its revision.
+QString writeSnapshot(QJsonObject snapshot)
 {
+    const QString revision = ThunderbirdCalendar::snapshotContentRevision(snapshot);
+    snapshot.insert(QStringLiteral("contentRevision"), revision);
+    snapshot.insert(QStringLiteral("snapshotDigest"), revision);
+    snapshot.insert(QStringLiteral("revisionCheckpoint"), ThunderbirdCalendar::snapshotRevisionCheckpoint(revision, revision));
     QDir().mkpath(cacheDirectory);
     QFile file(cacheDirectory + QStringLiteral("/events.json"));
     require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), QStringLiteral("could not write the test snapshot"));
     file.write(QJsonDocument(snapshot).toJson(QJsonDocument::Compact));
-    return ThunderbirdCalendar::snapshotContentRevision(snapshot);
+    return revision;
 }
 
 QJsonObject addDelta(const QString &calendarId, const QJsonObject &event)
@@ -162,7 +170,6 @@ QString envelope(const QString &previousRevision, const QString &revision, const
                  const std::optional<QJsonValue> &staleIds, int batchIndex = 0, int batchCount = 1)
 {
     QJsonObject object{
-        {QStringLiteral("schemaVersion"), 1},
         {QStringLiteral("previousRevision"), previousRevision},
         {QStringLiteral("revision"), revision},
         {QStringLiteral("batchIndex"), batchIndex},
@@ -209,6 +216,7 @@ struct Fixture {
         QDir(cacheDirectory).removeRecursively();
         warningsAboutRecovery = 0;
         warningsAboutEnvelope = 0;
+        warningsAboutInvalidSnapshot = 0;
         KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("ThunderbirdCalendarPlugin"));
         group.writeEntry(QStringLiteral("showStaleEvents"), showStaleEvents);
         group.sync();
@@ -453,6 +461,74 @@ void missingStaleListRecoversThroughCachePoll()
     QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection);
     require(f.recorder.silent(), QStringLiteral("a second poll finds nothing to do"));
 }
+
+// 10. Cache files that cannot be trusted are not used: a snapshot whose content no
+//     longer matches its revision checkpoint, and a journal without a valid
+//     header. A journal that belongs to an older snapshot is simply superseded:
+//     a crash after a snapshot is committed but before its journal is reset
+//     leaves such a journal behind, and the snapshot must still be used.
+void untrustworthyAndSupersededCacheFiles()
+{
+    const QList<Calendar> calendars{{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}};
+    const auto writeFile = [](const QString &name, const QByteArray &contents) {
+        QDir().mkpath(cacheDirectory);
+        QFile file(cacheDirectory + QLatin1Char('/') + name);
+        require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), QStringLiteral("could not write a test file"));
+        file.write(contents);
+    };
+    const auto header = [](const QString &baseRevision) {
+        return QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("header")},
+                                         {QStringLiteral("baseRevision"), baseRevision}})
+                   .toJson(QJsonDocument::Compact)
+            + '\n';
+    };
+    const QString unrelatedRevision(64, QLatin1Char('0'));
+
+    {   // A snapshot edited after its checkpoint was written.
+        Fixture f(false);
+        writeSnapshot(snapshotJson(calendars));
+        QFile file(cacheDirectory + QStringLiteral("/events.json"));
+        require(file.open(QIODevice::ReadOnly), QStringLiteral("could not read the test snapshot"));
+        QJsonObject snapshot = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        QJsonArray array = snapshot.value(QStringLiteral("calendars")).toArray();
+        QJsonObject calendar = array.at(0).toObject();
+        calendar.insert(QStringLiteral("name"), QStringLiteral("Edited behind the checkpoint's back"));
+        array.replace(0, calendar);
+        snapshot.insert(QStringLiteral("calendars"), array);
+        writeFile(QStringLiteral("events.json"), QJsonDocument(snapshot).toJson(QJsonDocument::Compact));
+        f.plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+        require(f.recorder.silent(), QStringLiteral("a snapshot that does not match its checkpoint must not be used"));
+        require(warningsAboutInvalidSnapshot >= 1, QStringLiteral("the refused snapshot must be logged"));
+    }
+    {   // A journal of an older snapshot is superseded by the current snapshot.
+        Fixture f(false);
+        writeSnapshot(snapshotJson(calendars));
+        writeFile(QStringLiteral("events.journal"), header(unrelatedRevision));
+        f.plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+        requireTitles(f.recorder.added, {"A1"}, "the snapshot is used although a journal of an older snapshot follows it");
+        require(warningsAboutInvalidSnapshot == 0, QStringLiteral("a superseded journal must not be reported as invalid"));
+    }
+    {   // A first line that is not a journal header makes the journal unusable.
+        Fixture f(false);
+        writeSnapshot(snapshotJson(calendars));
+        writeFile(QStringLiteral("events.journal"),
+                  QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("record")},
+                                            {QStringLiteral("baseRevision"), QStringLiteral("x")}})
+                          .toJson(QJsonDocument::Compact) + '\n');
+        f.plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+        require(f.recorder.silent(), QStringLiteral("a malformed journal header must not be used"));
+        require(warningsAboutInvalidSnapshot >= 1, QStringLiteral("the malformed header must be logged"));
+    }
+    {   // Control: a snapshot with the header of its own journal is used.
+        Fixture f(false);
+        const QString revision = writeSnapshot(snapshotJson(calendars));
+        writeFile(QStringLiteral("events.journal"), header(revision));
+        f.plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+        requireTitles(f.recorder.added, {"A1"}, "a snapshot and the header of its own journal are accepted");
+        require(warningsAboutInvalidSnapshot == 0, QStringLiteral("no warning expected for a valid cache"));
+    }
+}
 }
 
 int main(int argc, char **argv)
@@ -481,9 +557,10 @@ int main(int argc, char **argv)
     inconsistentStaleListsAcrossBatchesRecover();
     invalidStaleListIsIgnored();
     missingStaleListRecoversThroughCachePoll();
+    untrustworthyAndSupersededCacheFiles();
 
     std::cout << "Plugin stale-transition tests passed: healthy to stale and stale to healthy with stale events hidden, "
                  "shown-stale no-ops, unchanged lists, combined event changes in both directions, multi-batch revisions, invalid envelopes "
-                 "and recovery through the cache poll.\n";
+                 "recovery through the cache poll, untrustworthy cache files and superseded journals.\n";
     return 0;
 }
