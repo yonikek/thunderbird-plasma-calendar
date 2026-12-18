@@ -52,6 +52,7 @@ using ThunderbirdCalendar::BusPath;
 using ThunderbirdCalendar::MaxCalendars;
 using ThunderbirdCalendar::MaxEventsPerCalendar;
 using ThunderbirdCalendar::MaxJournalBytes;
+using ThunderbirdCalendar::MaxSnapshotBytes;
 using ThunderbirdCalendar::applyJournalDeltas;
 using ThunderbirdCalendar::cacheDirectory;
 using ThunderbirdCalendar::journalCachePath;
@@ -326,6 +327,11 @@ bool readSnapshotFile(const QString &path, QJsonObject *snapshot)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    // The same limit the Plasma provider applies: a larger file is not a
+    // snapshot this project wrote, and is replaced by the next full snapshot.
+    if (file.size() > MaxSnapshotBytes) {
         return false;
     }
     QJsonParseError parseError{};
@@ -608,6 +614,16 @@ bool writeSnapshotAtomically(const QString &path,
     const QByteArray data = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
     *serializationMs = phase.nsecsElapsed() / 1000000.0;
     *bytesWritten = data.size();
+    if (data.size() > MaxSnapshotBytes) {
+        // Never persist what the Plasma provider would refuse to read.
+        *commitMs = 0.0;
+        *error = QStringLiteral("the snapshot is %1 bytes, above the cache limit of %2 bytes; "
+                                "reduce the export window, turn off description or location export, "
+                                "or enable text truncation")
+                     .arg(data.size())
+                     .arg(MaxSnapshotBytes);
+        return false;
+    }
 
     phase.restart();
     if (!writeAtomicFile(path, data, error)) {
@@ -1114,7 +1130,8 @@ bool acceptSnapshot(const QJsonObject &message,
     double commitMs = 0.0;
     if (!writeSnapshotAtomically(cachePath, persistedSnapshot, &serializationMs, &commitMs,
                                  &bytesWritten, error)) {
-        *errorCode = QStringLiteral("CACHE_WRITE_ERROR");
+        *errorCode = bytesWritten > MaxSnapshotBytes ? QStringLiteral("SNAPSHOT_TOO_LARGE")
+                                                     : QStringLiteral("CACHE_WRITE_ERROR");
         timings->snapshotSerializationMs += serializationMs;
         timings->diskCommitMs += commitMs;
         return false;
