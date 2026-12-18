@@ -4,7 +4,7 @@
 
 A read-only bridge that makes calendars configured in Mozilla Thunderbird available in the KDE Plasma 6 Digital Clock. It uses Plasma's `CalendarEvents` plugin API, appears alongside other calendar providers, and does not require Akonadi or modify Plasma itself.
 
-**Version 0.9.0** · **GPL-2.0-or-later** · Pre-1.0 release
+**GPL-2.0-or-later** · Pre-1.0 release · current version in [`VERSION`](VERSION)
 
 > **AI disclosure**
 >
@@ -28,36 +28,7 @@ A read-only bridge that makes calendars configured in Mozilla Thunderbird availa
 
 ## How it works
 
-```text
-Thunderbird MailExtension
-  ├─ Experiment API reads calendars and event data
-  ├─ Calendar observers report add / modify / delete changes
-  └─ Native messaging sends length-prefixed JSON
-           │
-           ▼
-Native messaging host (C++ / Qt)
-  ├─ validates and persists snapshots and event changes
-  ├─ maintains the snapshot and append-only journal
-  └─ announces each revision (no event content) over session D-Bus
-           │
-           ▼
-Plasma CalendarEvents plugin (C++ / Qt)
-  ├─ loads and reconciles the persistent cache
-  └─ publishes event additions, modifications and removals
-           │
-           ▼
-Plasma Digital Clock agenda
-```
-
-### Synchronisation and recovery
-
-The extension performs a full snapshot when it starts, when recovery is needed, after relevant settings or calendar metadata changes, and during a periodic safety refresh. The default export window covers **90 days in the past** and **360 days in the future**. Calendars are queried in 30-day chunks, with up to three calendars queried concurrently. A query timeout or provider error is isolated to that calendar; its last successful events are retained and marked stale instead of being replaced with an empty list. If the extension has nothing cached for such a calendar (for example right after Thunderbird starts), the native host keeps the events it already holds for it, still marked stale, rather than treating the empty list as a deletion. A calendar that changes while it is being read exports what was read as ordinary data, without caching it, and is read again by the refresh that the change requests; only a read that overlaps a provider batch is marked stale, even if the batch started and ended entirely during the read (each calendar keeps a count of the batches it has started), because what was read may mix the states before and after the sync. If the native host stops acknowledging messages, the extension closes that connection and reconnects automatically. Late messages from a connection that was already abandoned are ignored. The native host announces each new revision to Plasma over D-Bus without any event content (previous revision, new revision and the list of stale calendars), so titles, descriptions and locations never cross the session bus. Plasma reads what changed from the journal, which it verifies record by record; it only treats the cache as reconciled once it has caught up with the journal's newest record, so a lost announcement is recovered by the periodic cache check; if the journal no longer holds the way from the revision it has shown to the new one, it rebuilds its view from the snapshot. When a revision completes with a different stale list and stale events are hidden, Plasma rebuilds from the snapshot so that the calendar's events disappear or reappear, without re-publishing events that stay visible.
-
-For ordinary changes, Thunderbird's `onAddItem`, `onModifyItem` and `onDeleteItem` observer callbacks send incremental updates. The extension coalesces changes by calendar ID and event UID. The native host appends a checksummed journal record and synchronises it to disk before acknowledging the update or notifying Plasma. A full snapshot whose calendars are unchanged and whose events differ is handled the same way: the host journals the difference as one record instead of rewriting the whole snapshot, which keeps both disk writes and Plasma's work proportional to what changed. Only a change to the calendars themselves (their number, names, colours or status), or a difference too large for one journal record, rewrites the snapshot and resets the journal. Events are compared and digested independently of the order in which a snapshot lists them.
-
-The journal uses a domain-separated SHA-256 revision chain, so an individual update does not require the entire calendar snapshot to be serialised and hashed. The host and Plasma plugin independently verify journal records during recovery. The journal is compacted into the snapshot after 128 records or 1 MiB. The project is pre-release and makes no effort to stay compatible between versions: build and install the extension, native host and plugin together. If the cache ever looks wrong after an update, delete `~/.cache/plasma-thunderbird-calendar`; it is rebuilt from Thunderbird. Every request to the native host needs a non-empty string `requestId`.
-
-The native host is started by Thunderbird through native messaging; it is not a background daemon. Plasma can reconstruct the latest event state from the snapshot and journal while Thunderbird is closed. A per-user lock permits only one active Thunderbird profile to use the integration at a time.
+A Thunderbird add-on reads your calendars and reports changes to a small native-messaging host. The host keeps a verified snapshot and an append-only journal in your cache directory and announces each new revision over the session bus without any event content. A Plasma `CalendarEvents` plugin reads that cache and publishes the events to the Digital Clock agenda, also while Thunderbird is closed. The complete design, including recovery behaviour, is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Event and time handling
 
@@ -79,6 +50,8 @@ The native host is started by Thunderbird through native messaging; it is not a 
 Use Qt 6 and KF6 packages, not Qt 5 or KF5.
 
 **Thunderbird compatibility:** the add-on manifest declares Thunderbird 128.0 as its minimum install version, but this is not a promise that every intervening release is compatible. The regular test target is the latest stable Thunderbird release only.
+
+Running the test suite additionally needs Node.js; see [Development](docs/DEVELOPMENT.md).
 
 ### Build dependencies
 
@@ -257,66 +230,7 @@ Only one Thunderbird profile per Unix user can use the integration at a time, in
 
 The cache is **not encrypted** and contains exported event data, including descriptions when enabled. Protect your user account and consider this before exporting sensitive calendars. Removing the cache while the host is running is not recommended; stop Thunderbird first.
 
-## Testing
-
-### Extension tests
-
-The JavaScript mock tests require Node.js but do not require Thunderbird:
-
-```sh
-node tests/experiment-api.cjs
-node tests/settings.cjs
-node tests/background-ack.cjs
-node tests/background-errors.cjs
-node tests/background-reconnect.cjs
-node tests/native-message-limit.cjs
-```
-
-They cover reconnecting after an unresponsive native host, settings clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries.
-
-### C++ and native-host tests
-
-Configure and build the project with testing enabled (the default when using CTest):
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
-```
-
-The Qt tests cover floating-time parsing under `Europe/London`, `America/New_York` and `Asia/Tokyo`, stale-event visibility and the stale-calendar list of revision announcements, cache retry behaviour, deterministic revision-chain hashing, the journal code shared by the host and the provider (applying deltas, transactional replay, torn tails, superseded and invalid journals, finding a journal tail), and the real Plasma provider driven by revision announcements (`thunderbird-calendar-plugin-stale-transitions`: calendars becoming stale or healthy, alone or together with event changes, while stale events are hidden or shown; multi-record revisions; lost announcements recovered by polling; compaction before a queued announcement is processed; and exact notification counts for a single modification among unchanged events).
-
-After building the native host, run the frame-size and timing tests:
-
-```sh
-python3 tests/native-host-limit.py ./build/bin/thunderbird-calendar-native-host
-python3 tests/native-host-timing.py ./build/bin/thunderbird-calendar-native-host
-python3 tests/native-host-stale-calendars.py ./build/bin/thunderbird-calendar-native-host
-python3 tests/native-host-journal-header.py ./build/bin/thunderbird-calendar-native-host
-```
-
-The D-Bus event-delta integration test requires `dbus-run-session`, `dbus-monitor` and `dbus-send`:
-
-```sh
-python3 tests/native-host-event-deltas.py ./build/bin/thunderbird-calendar-native-host
-```
-
-It exercises snapshot notification, revision announcements that carry no event content, the single-profile lock, snapshot diffing, journalling of events-only snapshot updates, direct add/modify/remove changes, date moves, journal replay, interrupted appends, compaction, restart recovery, a journal of an older snapshot being superseded, journals without a valid header, and missing-calendar recovery. It also verifies revision-chain hashes and snapshot checkpoints against an independent Python implementation, and includes a 50,000-event performance fixture whose full-snapshot measurements report content hashing, event indexing and event comparison separately.
-
-### Live integration check
-
-With Thunderbird running and a calendar enabled in Plasma:
-
-1. Create an event and confirm it appears in the Digital Clock agenda.
-2. Edit its title and time; confirm it updates without duplication.
-3. Move it to another date; confirm it disappears from the old date and appears on the new date.
-4. Move it to another calendar and delete it; verify the corresponding changes.
-5. Restart Plasma while Thunderbird is closed; confirm that cached events remain available.
-6. Test floating, UTC and timezone-qualified events in more than one system timezone, including DST transitions.
-
-Calendar-selection changes can trigger the upstream Plasma issue described at the top of this README on affected versions. Avoid treating a Plasma Shell crash during a bulk removal as evidence that Thunderbird synchronisation or journal recovery failed.
-
-## Troubleshooting and diagnostics
+## Troubleshooting
 
 - **No events:** enable **Enable debug logs**, inspect Thunderbird's Error Console, and check that `events.json` exists under `$XDG_CACHE_HOME/plasma-thunderbird-calendar/` (normally `~/.cache/`).
 - **Payload too large:** native messaging is limited to 32 MiB per frame. Reduce the export window, disable description/location export or enable truncation. Both the extension and host enforce the limit.
@@ -324,58 +238,10 @@ Calendar-selection changes can trigger the upstream Plasma issue described at th
 - **Another profile is active:** close the other Thunderbird instance completely. Only one profile per Unix user can own the native-host lock.
 - **Native host not found:** check that the manifest is installed in a directory searched by Thunderbird and that its executable path exists and is executable.
 - **Flatpak cannot connect:** check the proxy on the session bus, the host manifest search path, the Flatpak `--talk-name=org.freedesktop.NativeMessagingProxy` permission and the Gecko preference value `2`.
-- **Plasma-side diagnostics:** the provider is silent by default apart from warnings; see [Plasma-side logs](#plasma-side-logs) to enable the `org.kde.thunderbirdcalendar` logging category.
+- **Plasma-side diagnostics:** the provider is silent by default apart from warnings; see [Plasma-side logs](docs/DIAGNOSTICS.md#plasma-side-logs) to enable the `org.kde.thunderbirdcalendar` logging category.
 - **Plasma does not list the provider:** confirm that the plugin is installed under a Qt 6 `plasmacalendarplugins` directory and restart Plasma.
 
-### Native-host timing logs
-
-1. Rebuild and reinstall the project so Thunderbird launches the updated native host. Rebuilding only the XPI does not update the host executable.
-2. Enable **Enable debug logs** in the Thunderbird extension settings.
-3. Open Thunderbird's Error Console with Ctrl+Shift+J.
-4. Create, modify or delete an event. Direct updates report `native host direct-update phases (ms)`; full refreshes report `native host phases (ms)`. The diagnostics include validation, event indexing/application, revision hashing, journal serialisation, append, `fsync`, compaction, D-Bus notification and bytes written.
-
-For a direct update, compare the extension's acknowledgement duration with the host's processing time. `wait before message` is idle time between requests, not processing time for the current message.
-
-### Plasma-side logs
-
-The Plasma provider's diagnostics use the Qt logging category `org.kde.thunderbirdcalendar`. Debug and info messages are **off by default**, so they cost almost nothing (a flag check; the message arguments are not evaluated). Warnings, such as a rejected snapshot or a missed revision that could not be recovered, are always written to the user journal.
-
-Turn the diagnostics on only while investigating a problem: with a large calendar they write one journal line per `eventRemoved()` and `eventModified()` emission, which is itself slow. Choose one of these:
-
-- **Persistently**, in `~/.config/QtProject/qtlogging.ini` (create the file if necessary):
-
-  ```ini
-  [Rules]
-  org.kde.thunderbirdcalendar.debug=true
-  ```
-
-  Then restart Plasma Shell (`systemctl --user restart plasma-plasmashell`) or log out and back in. Remove the rule and restart again to turn the diagnostics off.
-
-- **For one session**, from a terminal. This replaces the running shell and ties it to that terminal:
-
-  ```sh
-  QT_LOGGING_RULES='org.kde.thunderbirdcalendar.debug=true' plasmashell --replace
-  ```
-
-The category is not registered with `kdebugsettings`, so it does not appear in that tool; use one of the methods above. Other rules in `QT_LOGGING_RULES` or `qtlogging.ini` are unaffected.
-
-Start the capture before restarting Plasma Shell so the log includes the provider's startup message:
-
-```sh
-journalctl --user -f -o short-precise \
-  | grep --line-buffered -F 'Thunderbird Calendar [Plasma]' \
-  | tee "$HOME/thunderbird-plasma-calendar-plasma.log"
-```
-
-Then restart Plasma Shell as described above, from another terminal. Reproduce the operation and stop the capture with Ctrl+C. With the category enabled, the provider logs every `loadEventsForDateRange()` request with a monotonically increasing request number, requested start/end dates, whether the range matches the previous request, the number of consecutive repeated-range requests and the elapsed time since the previous request. Each publication is correlated with its request number (or with the notification that caused it), loaded revision and event count. For full-range publications it separately measures snapshot reading, selection/revision setup, event filtering/conversion, published-UID indexing and synchronous `dataReady()` delivery. This helps distinguish time spent preparing a publication in the plugin from time spent in directly connected Plasma receivers. It does not suppress repeated requests or publications. The provider also reports the number of `eventRemoved()`, `eventModified()` and `dataReady()` emissions, plus total, average and maximum time spent inside each signal emission. These timings include synchronous work performed by direct-connected receivers; they do not include work deferred by queued connections. For removal and modification loops it logs progress before the first signal and every 50 signals, and it logs before each `dataReady()` call, so the log can still show progress if a receiving Plasma slot stalls. Every `eventRemoved()` emission also gets an individual duration record after the synchronous receiver returns, including its position in the operation, expected count when known, source and elapsed milliseconds. If a receiver never returns, that individual timing record cannot be written; the preceding progress message remains available. These diagnostics include revision IDs and counts, not event titles, descriptions or locations.
-
-For a Plasma Shell crash, also capture the **unfiltered** user journal around the crash and inspect the core dump; the filtered command above intentionally excludes KDE, Qt and systemd crash messages:
-
-```sh
-journalctl --user -b --since "YYYY-MM-DD HH:MM:SS" \
-  --until "YYYY-MM-DD HH:MM:SS" -o short-precise
-coredumpctl info plasmashell
-```
+For the native host's phase timings, the Plasma provider's logging category and what to capture after a Plasma Shell crash, see [Diagnostics](docs/DIAGNOSTICS.md).
 
 ## Known limitations
 
@@ -389,6 +255,12 @@ coredumpctl info plasmashell
 - Event locations can be exported to the cache, but the current Plasma provider does not display them.
 - The cache is unencrypted.
 - On affected Plasma Workspace versions, bulk `eventRemoved()` notifications can trigger expensive `DaysModel` resets. This is an upstream Plasma issue tracked in [KDE Bug 526769](https://bugs.kde.org/show_bug.cgi?id=526769); this project does not currently implement a workaround.
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md): components, synchronisation, journal and recovery.
+- [Development](docs/DEVELOPMENT.md): building for development, versioning, tests and continuous integration.
+- [Diagnostics](docs/DIAGNOSTICS.md): timing logs, Plasma-side logging and crash capture.
 
 ## License
 

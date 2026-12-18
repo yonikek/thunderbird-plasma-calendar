@@ -25,6 +25,8 @@
               ninja
               kdePackages.extra-cmake-modules
               python3
+              nodejs # extension tests
+              dbus # dbus-run-session, dbus-monitor and dbus-send for the host tests
               qt6.qtbase
               qt6.qtdeclarative
               kdePackages.kcoreaddons
