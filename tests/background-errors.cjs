@@ -236,7 +236,22 @@ const change = uid => ({
   assert.ok(![...timers.values()].some(timer => timer.delay === 160000),
     "snapshot errors must not retry forever after the configured retry budget");
 
-  console.log("Background error tests passed: snapshot fallback gates direct retries, permanent errors stop, profile locks back off and recover, direct and snapshot retries are bounded.");
+  // A snapshot that the host refuses as above its cache limit would be refused
+  // again, so it is reported without a retry. (The retry budget is spent by now;
+  // a retryable error would have said so, or scheduled another attempt.)
+  const errorsBeforeTooLarge = errors.length;
+  responsePlans.push({ ok: false, code: "SNAPSHOT_TOO_LARGE", error: "test snapshot above the cache limit" });
+  bridgeRefreshListener();
+  await runTimer(2500);
+  const tooLargeErrors = errors.slice(errorsBeforeTooLarge);
+  assert.ok(tooLargeErrors.some(line => line.includes("test snapshot above the cache limit")),
+    "a snapshot above the cache limit must be reported even with debug logging disabled");
+  assert.ok(!tooLargeErrors.some(line => line.includes("automatic snapshot retries paused")),
+    "a snapshot above the cache limit is not a retryable failure");
+  assert.ok(![...timers.values()].some(timer => timer.delay === 5000),
+    "a snapshot above the cache limit must not schedule a retry");
+
+  console.log("Background error tests passed: snapshot fallback gates direct retries, permanent errors stop, profile locks back off and recover, direct and snapshot retries are bounded, and a snapshot above the cache limit is not retried.");
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

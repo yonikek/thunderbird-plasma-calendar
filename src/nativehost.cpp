@@ -53,6 +53,19 @@ using ThunderbirdCalendar::MaxCalendars;
 using ThunderbirdCalendar::MaxEventsPerCalendar;
 using ThunderbirdCalendar::MaxJournalBytes;
 using ThunderbirdCalendar::MaxSnapshotBytes;
+
+// The limit the host applies to events.json. A test can lower it through the
+// environment, to reach the refusal without building a 64 MiB snapshot; the
+// variable can never raise the limit above the one shared with the provider.
+qint64 snapshotLimit()
+{
+    static const qint64 limit = [] {
+        bool ok = false;
+        const qint64 requested = qEnvironmentVariable("THUNDERBIRD_CALENDAR_TEST_MAX_SNAPSHOT_BYTES").toLongLong(&ok);
+        return ok && requested > 0 ? std::min(requested, MaxSnapshotBytes) : MaxSnapshotBytes;
+    }();
+    return limit;
+}
 using ThunderbirdCalendar::applyJournalDeltas;
 using ThunderbirdCalendar::cacheDirectory;
 using ThunderbirdCalendar::journalCachePath;
@@ -331,7 +344,7 @@ bool readSnapshotFile(const QString &path, QJsonObject *snapshot)
     }
     // The same limit the Plasma provider applies: a larger file is not a
     // snapshot this project wrote, and is replaced by the next full snapshot.
-    if (file.size() > MaxSnapshotBytes) {
+    if (file.size() > snapshotLimit()) {
         return false;
     }
     QJsonParseError parseError{};
@@ -614,14 +627,14 @@ bool writeSnapshotAtomically(const QString &path,
     const QByteArray data = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
     *serializationMs = phase.nsecsElapsed() / 1000000.0;
     *bytesWritten = data.size();
-    if (data.size() > MaxSnapshotBytes) {
+    if (data.size() > snapshotLimit()) {
         // Never persist what the Plasma provider would refuse to read.
         *commitMs = 0.0;
         *error = QStringLiteral("the snapshot is %1 bytes, above the cache limit of %2 bytes; "
                                 "reduce the export window, turn off description or location export, "
                                 "or enable text truncation")
                      .arg(data.size())
-                     .arg(MaxSnapshotBytes);
+                     .arg(snapshotLimit());
         return false;
     }
 
@@ -1130,7 +1143,7 @@ bool acceptSnapshot(const QJsonObject &message,
     double commitMs = 0.0;
     if (!writeSnapshotAtomically(cachePath, persistedSnapshot, &serializationMs, &commitMs,
                                  &bytesWritten, error)) {
-        *errorCode = bytesWritten > MaxSnapshotBytes ? QStringLiteral("SNAPSHOT_TOO_LARGE")
+        *errorCode = bytesWritten > snapshotLimit() ? QStringLiteral("SNAPSHOT_TOO_LARGE")
                                                      : QStringLiteral("CACHE_WRITE_ERROR");
         timings->snapshotSerializationMs += serializationMs;
         timings->diskCommitMs += commitMs;
