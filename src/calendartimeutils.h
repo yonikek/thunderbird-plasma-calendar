@@ -58,18 +58,21 @@ inline QDateTime parseDateTime(const QString &value, bool allDay, bool floating)
         }
 
         // A floating DATE-TIME is a wall-clock value, not a UTC instant.
-        // Attach the system timezone so Plasma receives the same clock fields
-        // as Thunderbird. Reject nonexistent local times in a DST spring gap
-        // rather than allowing QDateTime to silently shift them forward.
+        // Attach the system timezone so Plasma receives the same local-time
+        // interpretation as Thunderbird. When the requested wall time falls
+        // inside a spring-forward gap, QDateTime's default (legacy) transition
+        // resolution interprets it with the offset before the transition and
+        // converts that instant to the offset after it. This moves the time
+        // forward by the size of the gap (including non-hour transitions),
+        // matching Thunderbird instead of dropping the event. Do not compare
+        // the resolved date/time with the input: a difference is intentional
+        // for a nonexistent wall time.
         const QTimeZone systemZone = QTimeZone::systemTimeZone();
         if (!systemZone.isValid()) {
             return {};
         }
         const QDateTime local(date, time, systemZone);
-        if (!local.isValid() || local.date() != date || local.time() != time) {
-            return {};
-        }
-        return local;
+        return local.isValid() ? local : QDateTime();
     }
 
     QDateTime result = QDateTime::fromString(value, Qt::ISODateWithMs);

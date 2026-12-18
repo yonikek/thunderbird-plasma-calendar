@@ -52,7 +52,7 @@ inline QSet<QString> staleCalendarIds(const QJsonArray &calendars)
     return result;
 }
 
-// The same ids, sorted, as carried by every event-delta batch so that the
+// The same ids, sorted, as carried by every revision announcement so that the
 // plugin learns about stale-state changes even when no event changed.
 inline QJsonArray staleCalendarIdArray(const QJsonArray &calendars)
 {
@@ -65,7 +65,7 @@ inline QJsonArray staleCalendarIdArray(const QJsonArray &calendars)
     return result;
 }
 
-// Reads the "staleCalendarIds" member of an event-delta envelope. Returns false
+// Reads the "staleCalendarIds" member of a revision announcement. Returns false
 // if it is missing or malformed.
 inline bool staleCalendarIdsFromEnvelope(const QJsonObject &envelope, QSet<QString> *ids)
 {

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "calendarconfigmodel.h"
 
+#include "cachecommon.h"
+
 #include <KConfigGroup>
 #include <KSharedConfig>
 
@@ -16,16 +18,10 @@
 
 namespace
 {
-QString snapshotPath()
-{
-    return QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation)
-        + QStringLiteral("/plasma-thunderbird-calendar/events.json");
-}
-
 void notifyConfigurationChanged()
 {
     QDBusConnection::sessionBus().send(QDBusMessage::createSignal(
-        QStringLiteral("/org/kde/ThunderbirdCalendar"), QStringLiteral("org.kde.ThunderbirdCalendar"),
+        QString::fromLatin1(ThunderbirdCalendar::BusPath), QString::fromLatin1(ThunderbirdCalendar::BusInterface),
         QStringLiteral("ConfigurationChanged")));
 }
 }
@@ -126,7 +122,7 @@ void CalendarConfigModel::reload()
     const bool explicitSelection = group.hasKey(QStringLiteral("calendars"));
     const QStringList selected = group.readEntry(QStringLiteral("calendars"), QStringList());
 
-    QFile file(snapshotPath());
+    QFile file(ThunderbirdCalendar::snapshotCachePath());
     if (file.open(QIODevice::ReadOnly)) {
         const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
         if (document.isObject()) {

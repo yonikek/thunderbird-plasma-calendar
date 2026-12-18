@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.21)
-project(thunderbird-plasma-calendar VERSION 0.9.0 LANGUAGES CXX)
+
+# The VERSION file is the single source of truth for the release version. It
+# feeds the CMake project version, the Plasma plugin metadata, the XPI's
+# manifest.json and the Nix package. See docs/DEVELOPMENT.md.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" TBCAL_VERSION LIMIT_COUNT 1)
+if(NOT TBCAL_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "VERSION must contain MAJOR.MINOR.PATCH, found '${TBCAL_VERSION}'")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+
+project(thunderbird-plasma-calendar VERSION ${TBCAL_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +35,17 @@ find_package(KF6Declarative 6.0 CONFIG REQUIRED)
 find_package(KF6Config 6.0 CONFIG REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+# Files generated at configure time (currently the plugin metadata, which
+# carries the project version). The directory is on the include path of every
+# target that compiles the plugin, because moc resolves Q_PLUGIN_METADATA(FILE)
+# through it.
+set(TBCAL_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/thunderbirdcalendarplugin.json.in
+    ${TBCAL_GENERATED_DIR}/thunderbirdcalendarplugin.json
+    @ONLY
+)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(thunderbird-calendar-floating-time-test tests/floating-time.cpp)
@@ -41,6 +62,10 @@ if(BUILD_TESTING)
         COMMAND thunderbird-calendar-floating-time-test)
     set_tests_properties(thunderbird-calendar-floating-time-tokyo PROPERTIES
         ENVIRONMENT "TZ=Asia/Tokyo")
+    add_test(NAME thunderbird-calendar-floating-time-lord-howe
+        COMMAND thunderbird-calendar-floating-time-test)
+    set_tests_properties(thunderbird-calendar-floating-time-lord-howe PROPERTIES
+        ENVIRONMENT "TZ=Australia/Lord_Howe")
 
     add_executable(thunderbird-calendar-cache-retry-test tests/cache-retry.cpp)
     target_link_libraries(thunderbird-calendar-cache-retry-test PRIVATE Qt6::Core)
@@ -57,6 +82,11 @@ if(BUILD_TESTING)
     add_test(NAME thunderbird-calendar-revision-chain
         COMMAND thunderbird-calendar-revision-chain-test)
 
+    add_executable(thunderbird-calendar-journal-replay-test tests/journal-replay.cpp)
+    target_link_libraries(thunderbird-calendar-journal-replay-test PRIVATE Qt6::Core)
+    add_test(NAME thunderbird-calendar-journal-replay
+        COMMAND thunderbird-calendar-journal-replay-test)
+
     # Runs the real Plasma provider against temporary cache files. It needs no
     # D-Bus session; envelopes are delivered by invoking the provider's slot.
     add_executable(thunderbird-calendar-plugin-stale-test
@@ -64,7 +94,10 @@ if(BUILD_TESTING)
         src/calendareventplugin.cpp
         src/calendareventplugin.h
     )
-    target_include_directories(thunderbird-calendar-plugin-stale-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(thunderbird-calendar-plugin-stale-test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${TBCAL_GENERATED_DIR}
+    )
     target_link_libraries(thunderbird-calendar-plugin-stale-test PRIVATE
         Qt6::Core
         Qt6::DBus
@@ -73,6 +106,66 @@ if(BUILD_TESTING)
     )
     add_test(NAME thunderbird-calendar-plugin-stale-transitions
         COMMAND thunderbird-calendar-plugin-stale-test)
+
+    set_tests_properties(
+        thunderbird-calendar-floating-time-london
+        thunderbird-calendar-floating-time-new-york
+        thunderbird-calendar-floating-time-tokyo
+        thunderbird-calendar-floating-time-lord-howe
+        thunderbird-calendar-cache-retry
+        thunderbird-calendar-visibility
+        thunderbird-calendar-revision-chain
+        thunderbird-calendar-journal-replay
+        thunderbird-calendar-plugin-stale-transitions
+        PROPERTIES LABELS qt)
+
+    # Extension tests (Node.js, no Thunderbird needed). Every tests/*.cjs file
+    # is registered, so a new test cannot be forgotten.
+    find_program(NODE_EXECUTABLE NAMES node nodejs)
+    if(NODE_EXECUTABLE)
+        file(GLOB TBCAL_EXTENSION_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cjs)
+        foreach(script IN LISTS TBCAL_EXTENSION_TESTS)
+            get_filename_component(name ${script} NAME_WE)
+            add_test(NAME thunderbird-calendar-extension-${name}
+                COMMAND ${NODE_EXECUTABLE} ${script})
+            set_tests_properties(thunderbird-calendar-extension-${name} PROPERTIES
+                TIMEOUT 120 LABELS extension)
+        endforeach()
+    else()
+        message(WARNING "Node.js not found: the extension tests are not registered with CTest")
+    endif()
+
+    # The XPI is built by the default target; this checks that it carries the
+    # version from the VERSION file and the current extension sources.
+    add_test(NAME thunderbird-calendar-xpi
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/xpi-version.py
+                ${CMAKE_CURRENT_BINARY_DIR}/thunderbird-plasma-calendar.xpi
+                ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(thunderbird-calendar-xpi PROPERTIES TIMEOUT 60 LABELS extension)
+
+    # Native-host tests (Python): they drive the real host binary over native
+    # messaging, each in a private cache and runtime directory.
+    file(GLOB TBCAL_HOST_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-host-*.py)
+    find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session)
+    find_program(DBUS_MONITOR_EXECUTABLE dbus-monitor)
+    find_program(DBUS_SEND_EXECUTABLE dbus-send)
+    foreach(script IN LISTS TBCAL_HOST_TESTS)
+        get_filename_component(name ${script} NAME_WE)
+        set(timeout 120)
+        if(name STREQUAL "native-host-event-deltas")
+            # Needs its own D-Bus session and the monitoring tools.
+            if(NOT (DBUS_RUN_SESSION_EXECUTABLE AND DBUS_MONITOR_EXECUTABLE AND DBUS_SEND_EXECUTABLE))
+                message(WARNING "dbus-run-session, dbus-monitor or dbus-send not found: "
+                                "${name} is not registered with CTest")
+                continue()
+            endif()
+            set(timeout 600) # includes the 50,000-event performance fixture
+        endif()
+        add_test(NAME thunderbird-calendar-${name}
+            COMMAND ${Python3_EXECUTABLE} ${script} $<TARGET_FILE:thunderbird-calendar-native-host>)
+        set_tests_properties(thunderbird-calendar-${name} PROPERTIES
+            TIMEOUT ${timeout} LABELS native-host)
+    endforeach()
 endif()
 
 add_executable(thunderbird-calendar-native-host src/nativehost.cpp)
@@ -96,6 +189,7 @@ kcoreaddons_add_plugin(thunderbirdcalendar
     SOURCES src/calendareventplugin.cpp src/calendareventplugin.h src/plasmalogging.h
     INSTALL_NAMESPACE "plasmacalendarplugins"
 )
+target_include_directories(thunderbirdcalendar PRIVATE ${TBCAL_GENERATED_DIR})
 target_link_libraries(thunderbirdcalendar PRIVATE
     Qt6::Core
     Qt6::DBus
@@ -135,7 +229,9 @@ add_custom_command(
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/build-xpi.py
             --source ${CMAKE_CURRENT_SOURCE_DIR}/extension
             --output ${THUNDERBIRD_XPI}
+            --version ${PROJECT_VERSION}
     DEPENDS
+        VERSION
         tools/build-xpi.py
         extension/manifest.json
         extension/background.js

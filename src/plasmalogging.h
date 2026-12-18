@@ -5,5 +5,5 @@
 
 // Diagnostics of the Plasma-side provider. Debug and info messages are off by
 // default; warnings are always shown. Enable the diagnostics with, for example,
-// QT_LOGGING_RULES="org.kde.thunderbirdcalendar.debug=true" (see the README).
+// QT_LOGGING_RULES="org.kde.thunderbirdcalendar.debug=true" (see docs/DIAGNOSTICS.md).
 Q_DECLARE_LOGGING_CATEGORY(TBCalPlasma)
