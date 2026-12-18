@@ -124,6 +124,8 @@ Enable the module in your NixOS configuration:
 programs.thunderbird-plasma-calendar.enable = true;
 ```
 
+To use a different build, such as the flake's own package (built against the nixpkgs revision pinned in its `flake.lock`) or a modified one, set `programs.thunderbird-plasma-calendar.package`.
+
 Apply the configuration with `sudo nixos-rebuild switch`. The package is exposed in the system profile under `/run/current-system/sw/`. For native Thunderbird, register its host manifest:
 
 ```sh
