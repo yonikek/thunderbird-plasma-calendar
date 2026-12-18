@@ -44,8 +44,12 @@ int main()
     } else if (timezone == "Asia/Tokyo") {
         // Japan has no daylight-saving transition (UTC+9).
         expectedAbsoluteLocalTime = QTime(19, 34, 56, 125);
+    } else if (timezone == "Australia/Lord_Howe") {
+        // 12:34 at +02:00 is 10:34 UTC; Lord Howe is UTC+10:30
+        // during this date, so the viewer-local time is 21:04.
+        expectedAbsoluteLocalTime = QTime(21, 4, 56, 125);
     } else {
-        std::cerr << "Floating-time test requires TZ=Europe/London, America/New_York or Asia/Tokyo\n";
+        std::cerr << "Floating-time test requires TZ=Europe/London, America/New_York, Asia/Tokyo or Australia/Lord_Howe\n";
         return 2;
     }
 
@@ -64,11 +68,12 @@ int main()
             "timezone-qualified instant did not convert to the viewer's local timezone");
 
     // The spring-forward transition occurs on different dates and skips a
-    // different clock hour in London and New York. A floating time inside the
-    // missing local hour must be rejected rather than silently shifted.
+    // different clock interval in each zone. Floating times in that interval
+    // must be shifted forward by the transition size, as Thunderbird does.
     QDate springDate;
     QTime beforeSpringTime;
     QTime skippedSpringTime;
+    QTime shiftedSpringTime;
     QTime afterSpringTime;
     QDate spanningStartDate;
     QTime spanningStartTime;
@@ -81,6 +86,7 @@ int main()
         springDate = QDate(2026, 3, 29);
         beforeSpringTime = QTime(0, 30);
         skippedSpringTime = QTime(1, 30);
+        shiftedSpringTime = QTime(2, 30);
         afterSpringTime = QTime(3, 30);
         spanningStartDate = QDate(2026, 3, 28);
         spanningStartTime = QTime(23, 30);
@@ -92,6 +98,7 @@ int main()
         springDate = QDate(2026, 3, 8);
         beforeSpringTime = QTime(1, 30);
         skippedSpringTime = QTime(2, 30);
+        shiftedSpringTime = QTime(3, 30);
         afterSpringTime = QTime(3, 30);
         spanningStartDate = QDate(2026, 3, 7);
         spanningStartTime = QTime(23, 30);
@@ -99,6 +106,20 @@ int main()
         spanningEndTime = afterSpringTime;
         autumnDate = QDate(2026, 11, 1);
         repeatedAutumnTime = QTime(1, 30);
+    } else if (timezone == "Australia/Lord_Howe") {
+        // Lord Howe Island advances by 30 minutes, ensuring resolution uses
+        // the actual transition size rather than assuming a one-hour gap.
+        springDate = QDate(2026, 10, 4);
+        beforeSpringTime = QTime(1, 45);
+        skippedSpringTime = QTime(2, 15);
+        shiftedSpringTime = QTime(2, 45);
+        afterSpringTime = QTime(3, 15);
+        spanningStartDate = QDate(2026, 10, 3);
+        spanningStartTime = QTime(23, 30);
+        spanningEndDate = springDate;
+        spanningEndTime = afterSpringTime;
+        autumnDate = QDate(2026, 4, 5);
+        repeatedAutumnTime = QTime(1, 45);
     }
 
     if (springDate.isValid()) {
@@ -108,12 +129,15 @@ int main()
         const QDateTime afterSpring = ThunderbirdCalendar::parseDateTime(
             QStringLiteral("%1T%2").arg(springDate.toString(Qt::ISODate), afterSpringTime.toString(Qt::ISODate)),
             false, true);
-        const QDateTime skipped = ThunderbirdCalendar::parseDateTime(
+        const QDateTime shifted = ThunderbirdCalendar::parseDateTime(
             QStringLiteral("%1T%2").arg(springDate.toString(Qt::ISODate), skippedSpringTime.toString(Qt::ISODate)),
             false, true);
         requireWallTime(beforeSpring, springDate, beforeSpringTime, "pre-transition floating time shifted");
         requireWallTime(afterSpring, springDate, afterSpringTime, "post-transition floating time shifted");
-        require(!skipped.isValid(), "nonexistent spring-forward wall time must be rejected, not shifted");
+        requireWallTime(shifted, springDate, shiftedSpringTime,
+                        "floating time in a spring-forward gap was not shifted forward by the gap size");
+        require(shifted.offsetFromUtc() == afterSpring.offsetFromUtc(),
+                "shifted spring-gap time did not use the post-transition UTC offset");
 
         const QDateTime spanningStart = ThunderbirdCalendar::parseDateTime(
             QStringLiteral("%1T%2").arg(spanningStartDate.toString(Qt::ISODate), spanningStartTime.toString(Qt::ISODate)),
@@ -185,7 +209,7 @@ int main()
             "all-day DATE value changed during floating-time handling");
 
     std::cout << "Floating-time tests passed in " << timezone.constData()
-              << ": wall-clock preservation, absolute instant conversion, DST gap/repetition, "
+              << ": wall-clock preservation, absolute instant conversion, DST gap shifting/repetition, "
                  "multi-day transition, fractional seconds, invalid fields and all-day DATE.\n";
     return 0;
 }

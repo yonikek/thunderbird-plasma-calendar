@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "calendareventplugin.h"
+#include "cachecommon.h"
 #include "calendarvisibility.h"
 #include "calendartimeutils.h"
 #include "plasmalogging.h"
@@ -35,25 +36,13 @@ Q_LOGGING_CATEGORY(TBCalPlasma, "org.kde.thunderbirdcalendar", QtWarningMsg)
 
 namespace
 {
-constexpr auto BusPath = "/org/kde/ThunderbirdCalendar";
-constexpr auto BusInterface = "org.kde.ThunderbirdCalendar";
+// Shared with the native host; see cachecommon.h.
+using ThunderbirdCalendar::BusInterface;
+using ThunderbirdCalendar::BusPath;
+using ThunderbirdCalendar::MaxJournalBytes;
+using ThunderbirdCalendar::journalCachePath;
+using ThunderbirdCalendar::snapshotCachePath;
 constexpr auto ConfigGroupName = "ThunderbirdCalendarPlugin";
-
-QString cacheDirectoryPath()
-{
-    return QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation)
-        + QStringLiteral("/plasma-thunderbird-calendar");
-}
-
-QString snapshotPath()
-{
-    return cacheDirectoryPath() + QStringLiteral("/events.json");
-}
-
-QString journalPath()
-{
-    return cacheDirectoryPath() + QStringLiteral("/events.journal");
-}
 
 QString fileFingerprint(const QString &path)
 {
@@ -69,7 +58,7 @@ QString fileFingerprint(const QString &path)
 
 QString cacheFingerprint()
 {
-    return fileFingerprint(snapshotPath()) + QLatin1Char('|') + fileFingerprint(journalPath());
+    return fileFingerprint(snapshotCachePath()) + QLatin1Char('|') + fileFingerprint(journalCachePath());
 }
 
 QSet<QString> eventUids(const QMultiHash<QDate, CalendarEvents::EventData> &events)
@@ -88,125 +77,10 @@ bool showStaleEventsFromConfig()
     return group.readEntry(QStringLiteral("showStaleEvents"), true);
 }
 
-constexpr qint64 MaxJournalBytes = 16 * 1024 * 1024;
-constexpr int MaxEventsPerCalendar = 100000;
 
 QByteArray contentDigest(QJsonObject snapshot)
 {
     return ThunderbirdCalendar::snapshotContentDigest(std::move(snapshot)).toHex();
-}
-
-QByteArray journalRecordChecksum(QJsonObject record)
-{
-    record.remove(QStringLiteral("checksum"));
-    return QCryptographicHash::hash(
-        QJsonDocument(record).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex();
-}
-
-bool applyJournalDeltas(QJsonObject *snapshot, const QJsonArray &deltas, QString *error)
-{
-    QJsonArray calendars = snapshot->value(QStringLiteral("calendars")).toArray();
-    QHash<QString, int> calendarIndexes;
-    for (qsizetype index = 0; index < calendars.size(); ++index) {
-        const QString id = calendars.at(index).toObject().value(QStringLiteral("id")).toString();
-        if (!id.isEmpty()) {
-            calendarIndexes.insert(id, static_cast<int>(index));
-        }
-    }
-
-    QHash<QString, QHash<QString, QJsonObject>> grouped;
-    for (const QJsonValue &value : deltas) {
-        if (!value.isObject()) {
-            *error = QStringLiteral("journal delta is not an object");
-            return false;
-        }
-        const QJsonObject delta = value.toObject();
-        const QString operation = delta.value(QStringLiteral("operation")).toString();
-        const QString calendarId = delta.value(QStringLiteral("calendarId")).toString();
-        const QJsonValue eventValue = delta.value(QStringLiteral("event"));
-        if (!eventValue.isObject()) {
-            *error = QStringLiteral("journal delta has no event object");
-            return false;
-        }
-        const QJsonObject event = eventValue.toObject();
-        const QString uid = event.value(QStringLiteral("uid")).toString();
-        if ((operation != QStringLiteral("add") && operation != QStringLiteral("modify")
-             && operation != QStringLiteral("remove"))
-            || calendarId.isEmpty() || uid.isEmpty() || !calendarIndexes.contains(calendarId)) {
-            *error = QStringLiteral("journal delta has an invalid operation, UID or calendar ID");
-            return false;
-        }
-        grouped[calendarId].insert(uid, delta);
-    }
-
-    for (auto group = grouped.cbegin(); group != grouped.cend(); ++group) {
-        const int calendarIndex = calendarIndexes.value(group.key());
-        QJsonObject calendar = calendars.at(calendarIndex).toObject();
-        const QJsonArray oldEvents = calendar.value(QStringLiteral("events")).toArray();
-        QHash<QString, QJsonObject> eventMap;
-        QStringList order;
-        eventMap.reserve(oldEvents.size() + group.value().size());
-        order.reserve(oldEvents.size() + group.value().size());
-        for (const QJsonValue &eventValue : oldEvents) {
-            const QJsonObject event = eventValue.toObject();
-            const QString uid = event.value(QStringLiteral("uid")).toString();
-            if (!uid.isEmpty() && !eventMap.contains(uid)) {
-                eventMap.insert(uid, event);
-                order.append(uid);
-            }
-        }
-
-        QStringList orderedUids = group.value().keys();
-        std::sort(orderedUids.begin(), orderedUids.end());
-        for (const QString &uid : std::as_const(orderedUids)) {
-            const QJsonObject delta = group.value().value(uid);
-            const QString operation = delta.value(QStringLiteral("operation")).toString();
-            const QJsonObject event = delta.value(QStringLiteral("event")).toObject();
-            const auto existing = eventMap.constFind(uid);
-            if (operation == QStringLiteral("remove")) {
-                if (existing == eventMap.cend()) {
-                    *error = QStringLiteral("journal removes missing event '%1'").arg(uid);
-                    return false;
-                }
-                eventMap.remove(uid);
-            } else if (operation == QStringLiteral("add")) {
-                if (existing != eventMap.cend()) {
-                    *error = QStringLiteral("journal adds existing event '%1'").arg(uid);
-                    return false;
-                }
-                eventMap.insert(uid, event);
-                order.append(uid);
-            } else {
-                if (existing == eventMap.cend()) {
-                    *error = QStringLiteral("journal modifies missing event '%1'").arg(uid);
-                    return false;
-                }
-                const QJsonValue previous = delta.value(QStringLiteral("previous"));
-                if (previous.isObject() && existing.value() != previous.toObject()) {
-                    *error = QStringLiteral("journal modification has an unexpected previous value for '%1'").arg(uid);
-                    return false;
-                }
-                eventMap.insert(uid, event);
-            }
-        }
-
-        QJsonArray updatedEvents;
-        for (const QString &uid : std::as_const(order)) {
-            const auto event = eventMap.constFind(uid);
-            if (event != eventMap.cend()) {
-                updatedEvents.append(event.value());
-            }
-        }
-        if (updatedEvents.size() > MaxEventsPerCalendar) {
-            *error = QStringLiteral("journal exceeds the event limit for calendar '%1'").arg(group.key());
-            return false;
-        }
-        calendar.insert(QStringLiteral("events"), updatedEvents);
-        calendars.replace(calendarIndex, calendar);
-    }
-
-    snapshot->insert(QStringLiteral("calendars"), calendars);
-    return true;
 }
 
 bool replayJournal(QJsonObject *snapshot, QString *error)
@@ -219,7 +93,7 @@ bool replayJournal(QJsonObject *snapshot, QString *error)
         return false;
     }
 
-    const QString path = journalPath();
+    const QString path = journalCachePath();
     if (!QFile::exists(path)) {
         return true;
     }
@@ -234,75 +108,15 @@ bool replayJournal(QJsonObject *snapshot, QString *error)
         return false;
     }
     const QByteArray contents = journal.readAll();
-    const qsizetype headerEnd = contents.indexOf('\n');
-    if (headerEnd < 0) {
-        *error = QStringLiteral("event journal has no complete header");
+
+    const ThunderbirdCalendar::JournalReplay replay =
+        ThunderbirdCalendar::replayJournalContents(contents, baseRevision, snapshot);
+    if (replay.outcome == ThunderbirdCalendar::JournalReplay::Outcome::Invalid) {
+        *error = QStringLiteral("event %1").arg(replay.error);
         return false;
     }
-
-    QJsonParseError parseError{};
-    const QJsonDocument headerDocument = QJsonDocument::fromJson(contents.left(headerEnd), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !headerDocument.isObject()) {
-        *error = QStringLiteral("event journal header is invalid");
-        return false;
-    }
-    const QJsonObject header = headerDocument.object();
-    if (header.value(QStringLiteral("type")).toString() != QStringLiteral("header")
-        || !header.value(QStringLiteral("baseRevision")).isString()) {
-        *error = QStringLiteral("event journal header is invalid");
-        return false;
-    }
-
-    if (header.value(QStringLiteral("baseRevision")).toString() != baseRevision) {
-        // A full snapshot is committed before the journal header is reset.
-        // If a crash occurs between those operations, the newer snapshot wins,
-        // whatever the format of the journal it supersedes.
-        return true;
-    }
-
-    QString currentRevision = baseRevision;
-    qsizetype offset = headerEnd + 1;
-    while (offset < contents.size()) {
-        const qsizetype lineEnd = contents.indexOf('\n', offset);
-        if (lineEnd < 0) {
-            // Ignore only an incomplete trailing append. The native host will
-            // truncate it when it next opens the journal for recovery.
-            break;
-        }
-        const QByteArray line = contents.mid(offset, lineEnd - offset);
-        const QJsonDocument recordDocument = QJsonDocument::fromJson(line, &parseError);
-        if (parseError.error != QJsonParseError::NoError || !recordDocument.isObject()) {
-            *error = QStringLiteral("event journal contains an invalid complete record");
-            return false;
-        }
-        const QJsonObject record = recordDocument.object();
-        const QString previousRevision = record.value(QStringLiteral("previousRevision")).toString();
-        const QString revision = record.value(QStringLiteral("revision")).toString();
-        const QJsonValue deltas = record.value(QStringLiteral("deltas"));
-        if (record.value(QStringLiteral("type")).toString() != QStringLiteral("delta")
-            || previousRevision != currentRevision || revision.isEmpty() || !deltas.isArray()
-            || record.value(QStringLiteral("checksum")).toString().toLatin1() != journalRecordChecksum(record)) {
-            *error = QStringLiteral("event journal revision chain or checksum is invalid");
-            return false;
-        }
-        if (revision != ThunderbirdCalendar::nextDeltaRevision(currentRevision, deltas.toArray())) {
-            *error = QStringLiteral("event journal delta revision is invalid");
-            return false;
-        }
-        QString applyError;
-        if (!applyJournalDeltas(snapshot, deltas.toArray(), &applyError)) {
-            *error = QStringLiteral("could not replay event journal: %1").arg(applyError);
-            return false;
-        }
-        const QString generatedAt = record.value(QStringLiteral("generatedAt")).toString();
-        if (!generatedAt.isEmpty()) {
-            snapshot->insert(QStringLiteral("generatedAt"), generatedAt);
-        }
-        snapshot->insert(QStringLiteral("contentRevision"), revision);
-        currentRevision = revision;
-        offset = lineEnd + 1;
-    }
-
+    // A superseded journal belongs to an older snapshot and is ignored, and the
+    // records before a torn tail are used; the native host repairs the file.
     return true;
 }
 
@@ -403,7 +217,7 @@ QSet<QString> selectionFromConfig(const QJsonArray &calendars, bool *hasExplicit
 
 QJsonObject readSnapshot(QString *error = nullptr)
 {
-    QFile file(snapshotPath());
+    QFile file(snapshotCachePath());
     if (!file.open(QIODevice::ReadOnly)) {
         if (error) {
             *error = file.errorString();
@@ -485,7 +299,7 @@ ThunderbirdCalendarEventsPlugin::ThunderbirdCalendarEventsPlugin(QObject *parent
     bus.connect(QString(), QString::fromLatin1(BusPath), QString::fromLatin1(BusInterface),
                 QStringLiteral("EventsChanged"), this, SLOT(onEventsChanged()));
     bus.connect(QString(), QString::fromLatin1(BusPath), QString::fromLatin1(BusInterface),
-                QStringLiteral("EventsDelta"), this, SLOT(onEventsDelta(QString)));
+                QStringLiteral("EventsRevision"), this, SLOT(onEventsRevision(QString)));
     bus.connect(QString(), QString::fromLatin1(BusPath), QString::fromLatin1(BusInterface),
                 QStringLiteral("ConfigurationChanged"), this, SLOT(onConfigurationChanged()));
 
@@ -718,6 +532,9 @@ void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
     stageTimer.start();
 
     QString error;
+    // Stat the cache before reading it: anything written while it is being
+    // read then leaves a different fingerprint behind for the poll to find.
+    const QString fingerprint = cacheFingerprint();
     const QJsonObject snapshot = readSnapshot(&error);
     const qint64 snapshotReadNs = stageTimer.nsecsElapsed();
     if (snapshot.isEmpty() && !error.isEmpty()) {
@@ -725,7 +542,7 @@ void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
                    << "cannot read the calendar snapshot:" << error;
         // Keep the previous fingerprint. onCachePoll() must retry this failed
         // read even when the files do not change again.
-        m_cacheFingerprintTracker.markFailed(cacheFingerprint(), m_cacheRetryClock.elapsed());
+        m_cacheFingerprintTracker.markFailed(fingerprint, m_cacheRetryClock.elapsed());
         return;
     }
     stageTimer.start();
@@ -736,14 +553,6 @@ void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
     m_selectionInitialized = true;
     m_loadedRevision = snapshot.isEmpty() ? QString() : revisionForSnapshot(snapshot);
     const qint64 selectionAndRevisionNs = stageTimer.nsecsElapsed();
-    m_pendingRevision.clear();
-    m_pendingPreviousRevision.clear();
-    m_pendingStaleCalendarIds.clear();
-    m_receivedDeltaBatches.clear();
-    m_pendingBatchCount = 0;
-    m_pendingRevisionEventRemovedSignals = 0;
-    m_pendingRevisionEventModifiedSignals = 0;
-    m_pendingRevisionDataReadyEvents = 0;
 
     stageTimer.start();
     const auto events = eventsForCalendars(calendars, m_selectedCalendarIds, m_startDate, m_endDate,
@@ -753,7 +562,7 @@ void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
     stageTimer.start();
     m_publishedEventUids = eventUids(events);
     const qint64 publishedUidIndexNs = stageTimer.nsecsElapsed();
-    m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
+    m_cacheFingerprintTracker.markReconciled(fingerprint);
 
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication preparation for" << source
             << "snapshot read ms" << (static_cast<double>(snapshotReadNs) / NanosecondsPerMillisecond)
@@ -783,13 +592,16 @@ void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
 void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
 {
     QString error;
+    // Stat the cache before reading it: anything written while it is being
+    // read then leaves a different fingerprint behind for the poll to find.
+    const QString fingerprint = cacheFingerprint();
     const QJsonObject snapshot = readSnapshot(&error);
     if (snapshot.isEmpty() || !snapshot.value(QStringLiteral("calendars")).isArray()) {
         // Do not discard the current selection/revision or cache fingerprint
         // when the cache is temporarily unavailable. The unchanged fingerprint
         // must be retried by the next poll rather than suppressing recovery.
         qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: cannot reconcile calendar selection; snapshot is unavailable:" << error;
-        m_cacheFingerprintTracker.markFailed(cacheFingerprint(), m_cacheRetryClock.elapsed());
+        m_cacheFingerprintTracker.markFailed(fingerprint, m_cacheRetryClock.elapsed());
         return;
     }
 
@@ -836,15 +648,7 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
     const bool snapshotChanged = !m_loadedRevision.isEmpty() && newRevision != m_loadedRevision;
     m_loadedRevision = newRevision;
     m_publishedEventUids = newUids;
-    m_pendingRevision.clear();
-    m_pendingPreviousRevision.clear();
-    m_pendingStaleCalendarIds.clear();
-    m_receivedDeltaBatches.clear();
-    m_pendingBatchCount = 0;
-    m_pendingRevisionEventRemovedSignals = 0;
-    m_pendingRevisionEventModifiedSignals = 0;
-    m_pendingRevisionDataReadyEvents = 0;
-    m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
+    m_cacheFingerprintTracker.markReconciled(fingerprint);
 
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: applied calendar configuration; selected calendars"
             << m_selectedCalendarIds.size() << "stale calendars" << m_staleCalendarIds.size()
@@ -871,17 +675,20 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
 void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reason, bool republishUnchanged)
 {
     QString error;
+    // Stat the cache before reading it: anything written while it is being
+    // read then leaves a different fingerprint behind for the poll to find.
+    const QString fingerprint = cacheFingerprint();
     const QJsonObject snapshot = readSnapshot(&error);
     if (snapshot.isEmpty() || !snapshot.value(QStringLiteral("calendars")).isArray()) {
         qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: could not recover a missed event revision (" << reason << "): " << error;
-        m_cacheFingerprintTracker.markFailed(cacheFingerprint(), m_cacheRetryClock.elapsed());
+        m_cacheFingerprintTracker.markFailed(fingerprint, m_cacheRetryClock.elapsed());
         return;
     }
 
     const QString newRevision = revisionForSnapshot(snapshot);
     if (newRevision.isEmpty()) {
         qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: recovered snapshot has no content revision";
-        m_cacheFingerprintTracker.markFailed(cacheFingerprint(), m_cacheRetryClock.elapsed());
+        m_cacheFingerprintTracker.markFailed(fingerprint, m_cacheRetryClock.elapsed());
         return;
     }
 
@@ -895,7 +702,7 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
             m_selectedCalendarIds, m_hasExplicitSelection, m_staleCalendarIds, m_showStaleEvents,
             selected, hasExplicitSelection, newStaleIds, newShowStale);
     if (newRevision == m_loadedRevision && !viewConfigurationChanged) {
-        m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
+        m_cacheFingerprintTracker.markReconciled(fingerprint);
         return;
     }
 
@@ -942,15 +749,7 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
     m_selectionInitialized = true;
     m_publishedEventUids = currentUids;
     m_loadedRevision = newRevision;
-    m_pendingRevision.clear();
-    m_pendingPreviousRevision.clear();
-    m_pendingStaleCalendarIds.clear();
-    m_receivedDeltaBatches.clear();
-    m_pendingBatchCount = 0;
-    m_pendingRevisionEventRemovedSignals = 0;
-    m_pendingRevisionEventModifiedSignals = 0;
-    m_pendingRevisionDataReadyEvents = 0;
-    m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
+    m_cacheFingerprintTracker.markReconciled(fingerprint);
 
     if (!additions.isEmpty()) {
         emitDataReady(additions, signalTimings);
@@ -976,69 +775,13 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
             << "eventModified" << signalTimings.eventModifiedCount;
 }
 
-void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
+// Applies one record's deltas to what Plasma has been shown. staleIds is the set
+// of stale calendars after the revision the record belongs to: the deltas are
+// judged by the state the revision establishes, so a calendar that is becoming
+// stale is never given new events that the rebuild would remove again.
+void ThunderbirdCalendarEventsPlugin::applyDeltasToView(const QJsonArray &deltas, const QSet<QString> &staleIds,
+                                                        const QString &origin)
 {
-    if (!m_startDate.isValid() || !m_endDate.isValid()) {
-        return;
-    }
-
-    QJsonParseError parseError{};
-    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        return;
-    }
-    const QJsonObject envelope = document.object();
-    const QString previousRevision = envelope.value(QStringLiteral("previousRevision")).toString();
-    const QString revision = envelope.value(QStringLiteral("revision")).toString();
-    const int batchIndex = envelope.value(QStringLiteral("batchIndex")).toInt(-1);
-    const int batchCount = envelope.value(QStringLiteral("batchCount")).toInt(0);
-    if (revision.isEmpty() || previousRevision.isEmpty()
-        || batchIndex < 0 || batchCount < 1 || batchIndex >= batchCount) {
-        return;
-    }
-    QSet<QString> envelopeStaleIds;
-    if (!staleCalendarIdsFromEnvelope(envelope, &envelopeStaleIds)) {
-        // Without the calendar state the visibility of events cannot be kept in
-        // step. The cache fingerprint stays unreconciled, so the next poll
-        // recovers from the durable snapshot and journal.
-        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: ignoring an event-delta batch without a valid staleCalendarIds list";
-        return;
-    }
-    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: received event-delta batch" << batchIndex + 1 << "of" << batchCount
-            << "deltas" << envelope.value(QStringLiteral("deltas")).toArray().size()
-            << "from" << previousRevision << "to" << revision;
-    // A range load can race with a D-Bus delta: if it read the already-updated
-    // snapshot, its content revision matches and this delta must be ignored.
-    if (revision == m_loadedRevision) {
-        return;
-    }
-    if (m_pendingRevision.isEmpty()) {
-        if (previousRevision != m_loadedRevision) {
-            qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: received an out-of-sequence event delta; reconciling from the durable journal. Expected base"
-                       << m_loadedRevision << "received" << previousRevision;
-            reconcileFromSnapshot(QStringLiteral("D-Bus revision gap"));
-            return;
-        }
-        m_pendingPreviousRevision = previousRevision;
-        m_pendingRevision = revision;
-        m_pendingStaleCalendarIds = envelopeStaleIds;
-        m_pendingBatchCount = batchCount;
-        m_receivedDeltaBatches.clear();
-        m_pendingRevisionEventRemovedSignals = 0;
-        m_pendingRevisionEventModifiedSignals = 0;
-        m_pendingRevisionDataReadyEvents = 0;
-    } else if (m_pendingPreviousRevision != previousRevision
-               || m_pendingRevision != revision || m_pendingBatchCount != batchCount
-               || m_pendingStaleCalendarIds != envelopeStaleIds) {
-        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: overlapping event-delta batch; reconciling from the durable journal";
-        reconcileFromSnapshot(QStringLiteral("overlapping D-Bus delta batches"));
-        return;
-    }
-    if (m_receivedDeltaBatches.contains(batchIndex)) {
-        return;
-    }
-
-    const QJsonArray deltas = envelope.value(QStringLiteral("deltas")).toArray();
     QMultiHash<QDate, CalendarEvents::EventData> additions;
     quint64 batchRemovalProgress = 0;
     SignalEmissionTimings signalTimings;
@@ -1061,7 +804,7 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         // Judge the deltas by the state this revision establishes. A calendar
         // that is becoming stale must not have new events published only for the
         // rebuild at the end of the revision to remove them again.
-        const bool selected = isCalendarSelected(calendarId, m_pendingStaleCalendarIds);
+        const bool selected = isCalendarSelected(calendarId, staleIds);
 
         const QJsonObject source = delta.value(QStringLiteral("event")).toObject();
         CalendarEvents::EventData event;
@@ -1085,8 +828,7 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         if (operation == QStringLiteral("remove")) {
             if (selected && newVisible && m_publishedEventUids.remove(event.uid()) > 0) {
                 emitEventRemoved(event.uid(),
-                                 QStringLiteral("event-delta batch %1/%2")
-                                     .arg(batchIndex + 1).arg(batchCount),
+                                 origin,
                                  batchRemovalProgress, signalTimings);
             }
             continue;
@@ -1110,8 +852,7 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
                 if (previousWasPublished) {
                     m_publishedEventUids.remove(previousEvent.uid());
                     emitEventRemoved(previousEvent.uid(),
-                                     QStringLiteral("event-delta batch %1/%2")
-                                         .arg(batchIndex + 1).arg(batchCount),
+                                     origin,
                                      batchRemovalProgress, signalTimings);
                 }
                 if (m_publishedEventUids.contains(event.uid())) {
@@ -1130,8 +871,7 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
             if (previousWasPublished) {
                 m_publishedEventUids.remove(previousEvent.uid());
                 emitEventRemoved(previousEvent.uid(),
-                                 QStringLiteral("event-delta batch %1/%2")
-                                     .arg(batchIndex + 1).arg(batchCount),
+                                 origin,
                                  batchRemovalProgress, signalTimings);
             }
         } else if (newVisible) {
@@ -1162,54 +902,97 @@ void ThunderbirdCalendarEventsPlugin::onEventsDelta(const QString &json)
         }
     }
 
-    m_pendingRevisionEventRemovedSignals += signalTimings.eventRemovedCount;
-    m_pendingRevisionEventModifiedSignals += signalTimings.eventModifiedCount;
-    m_pendingRevisionDataReadyEvents += signalTimings.dataReadyEvents;
-    logSignalEmissionTimings(QStringLiteral("event-delta batch %1/%2")
-                                 .arg(batchIndex + 1).arg(batchCount),
-                             signalTimings);
-    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: event-delta signal counts for batch"
-            << batchIndex + 1 << "of" << batchCount
-            << "eventRemoved" << signalTimings.eventRemovedCount
-            << "eventModified" << signalTimings.eventModifiedCount
-            << "dataReady events" << signalTimings.dataReadyEvents
-            << "revision totals so far: eventRemoved" << m_pendingRevisionEventRemovedSignals
-            << "eventModified" << m_pendingRevisionEventModifiedSignals
-            << "dataReady events" << m_pendingRevisionDataReadyEvents;
+    logSignalEmissionTimings(origin, signalTimings);
+}
 
-    m_receivedDeltaBatches.insert(batchIndex);
-    if (m_receivedDeltaBatches.size() == m_pendingBatchCount) {
-        m_loadedRevision = m_pendingRevision;
-        // The deltas only describe events. A calendar becoming stale or healthy
-        // changes which events are visible without changing any event, and an
-        // empty batch is sent for exactly that kind of metadata-only change.
-        const bool staleStateChanged = m_pendingStaleCalendarIds != m_staleCalendarIds;
-        const bool rebuildView = staleStateChanged && !m_showStaleEvents;
-        if (staleStateChanged && m_showStaleEvents) {
-            // Stale events are shown anyway, so nothing becomes visible or
-            // hidden. Keep the baseline current for the next revision.
-            m_staleCalendarIds = m_pendingStaleCalendarIds;
-        }
-        if (!rebuildView) {
-            m_cacheFingerprintTracker.markReconciled(cacheFingerprint());
-        }
-        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: completed event-delta revision" << m_loadedRevision
-                << "published events" << m_publishedEventUids.size()
-                << "signal totals: eventRemoved" << m_pendingRevisionEventRemovedSignals
-                << "eventModified" << m_pendingRevisionEventModifiedSignals
-                << "dataReady events" << m_pendingRevisionDataReadyEvents;
-        m_pendingRevision.clear();
-        m_pendingPreviousRevision.clear();
-        m_pendingStaleCalendarIds.clear();
-        m_receivedDeltaBatches.clear();
-        m_pendingBatchCount = 0;
-        m_pendingRevisionEventRemovedSignals = 0;
-        m_pendingRevisionEventModifiedSignals = 0;
-        m_pendingRevisionDataReadyEvents = 0;
-        if (rebuildView) {
-            // Add or remove the events of the calendars whose state changed.
-            // Events that stay visible were already updated by the deltas.
-            reconcileFromSnapshot(QStringLiteral("calendar state change"), false);
-        }
+// The host announces each new revision; no event content travels over D-Bus.
+// What changed is read from the journal, whose records are checksummed and
+// chained. If the journal no longer holds the way from the revision shown to the
+// new one (the host rewrote the snapshot, for example after a calendar changed),
+// the view is rebuilt from the snapshot.
+void ThunderbirdCalendarEventsPlugin::onEventsRevision(const QString &json)
+{
+    if (!m_startDate.isValid() || !m_endDate.isValid()) {
+        return;
+    }
+
+    QJsonParseError parseError{};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        return;
+    }
+    const QJsonObject envelope = document.object();
+    const QString previousRevision = envelope.value(QStringLiteral("previousRevision")).toString();
+    const QString revision = envelope.value(QStringLiteral("revision")).toString();
+    QSet<QString> staleIds;
+    if (revision.isEmpty() || previousRevision.isEmpty() || !staleCalendarIdsFromEnvelope(envelope, &staleIds)) {
+        // The cache fingerprint stays unreconciled, so the next poll recovers
+        // from the durable snapshot and journal.
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: ignoring a malformed revision announcement";
+        return;
+    }
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: revision announced from" << previousRevision << "to" << revision;
+
+    // A range load can race with the announcement: if it read the already
+    // updated cache, its revision matches and there is nothing to do.
+    if (revision == m_loadedRevision) {
+        return;
+    }
+    if (previousRevision != m_loadedRevision) {
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: received an out-of-sequence revision; reconciling from the durable cache. Expected"
+                   << m_loadedRevision << "received" << previousRevision;
+        reconcileFromSnapshot(QStringLiteral("out-of-sequence revision"));
+        return;
+    }
+
+    QList<QJsonArray> deltaSets;
+    QString tailError;
+    bool moreRecords = false;
+    // Stat before reading: a record appended while the journal is being read
+    // leaves a different fingerprint behind for the poll to find.
+    const QString fingerprint = cacheFingerprint();
+    QFile journal(journalCachePath());
+    bool haveTail = false;
+    if (!journal.open(QIODevice::ReadOnly)) {
+        tailError = QStringLiteral("the journal cannot be opened");
+    } else if (journal.size() > MaxJournalBytes) {
+        tailError = QStringLiteral("the journal is too large");
+    } else {
+        haveTail = ThunderbirdCalendar::findJournalTail(journal.readAll(), previousRevision, revision, &deltaSets,
+                                                        &tailError, &moreRecords);
+    }
+    if (!haveTail) {
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: rebuilding the view from the snapshot:" << tailError;
+        reconcileFromSnapshot(QStringLiteral("snapshot rewritten"));
+        return;
+    }
+
+    for (const QJsonArray &deltas : std::as_const(deltaSets)) {
+        applyDeltasToView(deltas, staleIds, QStringLiteral("journal revision"));
+    }
+    m_loadedRevision = revision;
+
+    // The deltas only describe events. A calendar becoming stale or healthy
+    // changes which events are visible without changing any event.
+    const bool staleStateChanged = staleIds != m_staleCalendarIds;
+    const bool rebuildView = staleStateChanged && !m_showStaleEvents;
+    if (staleStateChanged && m_showStaleEvents) {
+        // Stale events are shown anyway, so nothing becomes visible or hidden.
+        // Keep the baseline current for the next revision.
+        m_staleCalendarIds = staleIds;
+    }
+    // The journal may already hold records beyond this revision, whose
+    // announcements are still to come or were lost. Only a provider that has
+    // caught up with the journal may call the cache reconciled; otherwise the
+    // next poll recovers what is missing.
+    if (!rebuildView && !moreRecords) {
+        m_cacheFingerprintTracker.markReconciled(fingerprint);
+    }
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: completed revision" << m_loadedRevision
+            << "records" << deltaSets.size();
+    if (rebuildView) {
+        // Add or remove the events of the calendars whose state changed. Events
+        // that stay visible were already updated by the deltas.
+        reconcileFromSnapshot(QStringLiteral("calendar state change"), false);
     }
 }
