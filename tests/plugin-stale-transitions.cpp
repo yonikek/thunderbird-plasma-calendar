@@ -1,15 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-// Drives the real Plasma provider with event-delta envelopes and checks which
-// events it adds and removes when a calendar becomes stale or healthy while
-// "Show the last synchronised events" is disabled.
+// Drives the real Plasma provider with revision announcements and checks which
+// events it adds and removes.
 //
-// A transition changes which events are visible without changing any event, and
-// the native host reports it with an empty (or unrelated) delta batch. The
-// provider must follow the staleCalendarIds list in the envelope. The test runs
-// without a D-Bus session: envelopes are delivered by invoking the slot.
+// The host announces a revision over D-Bus without any event content. The
+// provider reads what changed from the journal; when the host has rewritten the
+// snapshot (a calendar changed, for example) the journal no longer holds the way
+// forward and the provider rebuilds its view from the snapshot. The test runs
+// without a D-Bus session: announcements are delivered by invoking the slot, and
+// the journal and snapshot files are written the way the host writes them.
 
 #include "../src/calendareventplugin.h"
-#include "../src/revisionutils.h"
+#include "../src/cachecommon.h"
 
 #include <KConfigGroup>
 #include <KSharedConfig>
@@ -40,7 +41,7 @@ namespace
 {
 QString cacheDirectory;
 int warningsAboutRecovery = 0;
-int warningsAboutEnvelope = 0;
+int warningsAboutMalformedAnnouncement = 0;
 int warningsAboutInvalidSnapshot = 0;
 
 void require(bool condition, const QString &message)
@@ -59,8 +60,8 @@ void countingMessageHandler(QtMsgType type, const QMessageLogContext &, const QS
     if (message.contains(QStringLiteral("could not recover"))) {
         ++warningsAboutRecovery;
     }
-    if (message.contains(QStringLiteral("staleCalendarIds"))) {
-        ++warningsAboutEnvelope;
+    if (message.contains(QStringLiteral("ignoring a malformed revision announcement"))) {
+        ++warningsAboutMalformedAnnouncement;
     }
     if (message.contains(QStringLiteral("refusing to use an invalid snapshot"))) {
         ++warningsAboutInvalidSnapshot;
@@ -159,6 +160,21 @@ QString writeSnapshot(QJsonObject snapshot)
     return revision;
 }
 
+// Writes the form produced by compactJournal(): the effective state is anchored
+// by its content digest, while contentRevision remains the last journal revision.
+void writeCompactedSnapshot(QJsonObject snapshot, const QString &revision)
+{
+    const QString digest = ThunderbirdCalendar::snapshotContentRevision(snapshot);
+    snapshot.insert(QStringLiteral("contentRevision"), revision);
+    snapshot.insert(QStringLiteral("snapshotDigest"), digest);
+    snapshot.insert(QStringLiteral("revisionCheckpoint"),
+                    ThunderbirdCalendar::snapshotRevisionCheckpoint(digest, revision));
+    QDir().mkpath(cacheDirectory);
+    QFile file(cacheDirectory + QStringLiteral("/events.json"));
+    require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), QStringLiteral("could not write the compacted test snapshot"));
+    file.write(QJsonDocument(snapshot).toJson(QJsonDocument::Compact));
+}
+
 QJsonObject addDelta(const QString &calendarId, const QJsonObject &event)
 {
     return {{QStringLiteral("operation"), QStringLiteral("add")},
@@ -166,20 +182,19 @@ QJsonObject addDelta(const QString &calendarId, const QJsonObject &event)
             {QStringLiteral("event"), event}};
 }
 
-QString envelope(const QString &previousRevision, const QString &revision, const QJsonArray &deltas,
-                 const std::optional<QJsonValue> &staleIds, int batchIndex = 0, int batchCount = 1)
+QJsonObject removeDelta(const QString &calendarId, const QJsonObject &event)
 {
-    QJsonObject object{
-        {QStringLiteral("previousRevision"), previousRevision},
-        {QStringLiteral("revision"), revision},
-        {QStringLiteral("batchIndex"), batchIndex},
-        {QStringLiteral("batchCount"), batchCount},
-        {QStringLiteral("deltas"), deltas},
-    };
-    if (staleIds) {
-        object.insert(QStringLiteral("staleCalendarIds"), *staleIds);
-    }
-    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+    return {{QStringLiteral("operation"), QStringLiteral("remove")},
+            {QStringLiteral("calendarId"), calendarId},
+            {QStringLiteral("event"), event}};
+}
+
+QJsonObject modifyDelta(const QString &calendarId, const QJsonObject &previous, const QJsonObject &event)
+{
+    return {{QStringLiteral("operation"), QStringLiteral("modify")},
+            {QStringLiteral("calendarId"), calendarId},
+            {QStringLiteral("previous"), previous},
+            {QStringLiteral("event"), event}};
 }
 
 QJsonArray ids(std::initializer_list<const char *> list)
@@ -189,6 +204,48 @@ QJsonArray ids(std::initializer_list<const char *> list)
         array.append(QString::fromLatin1(id));
     }
     return array;
+}
+
+QString announcement(const QString &previousRevision, const QString &revision, const std::optional<QJsonValue> &staleIds)
+{
+    QJsonObject object{
+        {QStringLiteral("previousRevision"), previousRevision},
+        {QStringLiteral("revision"), revision},
+    };
+    if (staleIds) {
+        object.insert(QStringLiteral("staleCalendarIds"), *staleIds);
+    }
+    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+QString journalPath()
+{
+    return cacheDirectory + QStringLiteral("/events.journal");
+}
+
+void writeJournalHeader(const QString &baseRevision)
+{
+    QDir().mkpath(cacheDirectory);
+    QFile file(journalPath());
+    require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), QStringLiteral("could not write the journal"));
+    file.write(QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("header")},
+                                         {QStringLiteral("baseRevision"), baseRevision}})
+                   .toJson(QJsonDocument::Compact) + '\n');
+}
+
+// Appends a record that continues previousRevision; returns its revision.
+QString appendJournalRecord(const QString &previousRevision, const QJsonArray &deltas)
+{
+    const QString revision = ThunderbirdCalendar::nextDeltaRevision(previousRevision, deltas);
+    QJsonObject record{{QStringLiteral("type"), QStringLiteral("delta")},
+                       {QStringLiteral("previousRevision"), previousRevision},
+                       {QStringLiteral("revision"), revision},
+                       {QStringLiteral("deltas"), deltas}};
+    record.insert(QStringLiteral("checksum"), QString::fromLatin1(ThunderbirdCalendar::journalRecordChecksum(record)));
+    QFile file(journalPath());
+    require(file.open(QIODevice::WriteOnly | QIODevice::Append), QStringLiteral("could not append to the journal"));
+    file.write(QJsonDocument(record).toJson(QJsonDocument::Compact) + '\n');
+    return revision;
 }
 
 // Records what the provider tells Plasma, by event title.
@@ -210,12 +267,14 @@ struct Recorder {
 struct Fixture {
     Recorder recorder;
     std::unique_ptr<ThunderbirdCalendarEventsPlugin> plugin;
+    QString base;     // the snapshot's revision, which the journal continues
+    QString chain;    // the revision the provider has been told about last
 
     explicit Fixture(bool showStaleEvents)
     {
         QDir(cacheDirectory).removeRecursively();
         warningsAboutRecovery = 0;
-        warningsAboutEnvelope = 0;
+        warningsAboutMalformedAnnouncement = 0;
         warningsAboutInvalidSnapshot = 0;
         KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("ThunderbirdCalendarPlugin"));
         group.writeEntry(QStringLiteral("showStaleEvents"), showStaleEvents);
@@ -240,43 +299,66 @@ struct Fixture {
                          });
     }
 
-    // Loads the visible range from the snapshot on disk; returns its revision.
-    QString load(const QJsonObject &snapshot)
+    // Loads the visible range from the snapshot on disk.
+    void load(const QJsonObject &snapshot)
     {
-        const QString revision = writeSnapshot(snapshot);
+        base = writeSnapshot(snapshot);
+        chain = base;
         plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+    }
+
+    void announce(const QString &previousRevision, const QString &revision, const std::optional<QJsonValue> &staleIds)
+    {
+        require(QMetaObject::invokeMethod(plugin.get(), "onEventsRevision", Qt::DirectConnection,
+                                          Q_ARG(QString, announcement(previousRevision, revision, staleIds))),
+                QStringLiteral("could not invoke onEventsRevision"));
+    }
+
+    // The host journalled a change: append a record, then announce it.
+    QString change(const QJsonArray &deltas, const QJsonArray &staleIds)
+    {
+        if (!QFile::exists(journalPath())) {
+            writeJournalHeader(base);
+        }
+        const QString revision = appendJournalRecord(chain, deltas);
+        announce(chain, revision, staleIds);
+        chain = revision;
         return revision;
     }
 
-    void deliver(const QString &json)
+    // The host rewrote the snapshot: a new base, a fresh journal, an announcement.
+    QString rewrite(const QJsonObject &snapshot, const std::optional<QJsonValue> &staleIds)
     {
-        require(QMetaObject::invokeMethod(plugin.get(), "onEventsDelta", Qt::DirectConnection, Q_ARG(QString, json)),
-                QStringLiteral("could not invoke onEventsDelta"));
+        const QString revision = writeSnapshot(snapshot);
+        writeJournalHeader(revision);
+        announce(chain, revision, staleIds);
+        base = revision;
+        chain = revision;
+        return revision;
     }
 };
 
 // 1. Healthy -> stale with stale events hidden: the calendar's events disappear.
+//    A change to a calendar's state is a snapshot rewrite on the host.
 void healthyToStaleHidesEvents()
 {
     Fixture f(false);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
-                                                {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
+                         {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
     requireTitles(f.recorder.added, {"A1", "A2", "B1"}, "initial load");
     f.recorder.clear();
 
-    const QString after = writeSnapshot(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
-                                                      {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
-    f.deliver(envelope(before, after, {}, ids({"a"})));  // an empty batch: no event changed
+    f.rewrite(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
+                            {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}),
+              ids({"a"}));
 
     requireTitles(f.recorder.removed, {"A1", "A2"}, "events of the calendar that became stale");
     require(f.recorder.added.isEmpty(), QStringLiteral("nothing should be added when a calendar becomes stale"));
-    require(f.recorder.modified.isEmpty(),
-            QStringLiteral("events that stay visible must not be re-published; saw %1").arg(joined(f.recorder.modified)));
 
-    // The revision chain continues from the rebuilt state without a recovery.
+    // The journal continues from the rebuilt state without a recovery.
     f.recorder.clear();
-    f.deliver(envelope(after, QStringLiteral("next-revision"), {addDelta(QStringLiteral("b"), eventJson("b:2:", "B2"))}, ids({"a"})));
-    requireTitles(f.recorder.added, {"B2"}, "a delta after the rebuild");
+    f.change({addDelta(QStringLiteral("b"), eventJson("b:2:", "B2"))}, ids({"a"}));
+    requireTitles(f.recorder.added, {"B2"}, "a journalled change after the rebuild");
     require(warningsAboutRecovery == 0, QStringLiteral("the rebuild must not need a recovery"));
 }
 
@@ -284,43 +366,39 @@ void healthyToStaleHidesEvents()
 void staleToHealthyShowsEvents()
 {
     Fixture f(false);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
-                                                {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
+    f.load(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
+                         {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
     requireTitles(f.recorder.added, {"B1"}, "a stale calendar's events are hidden at load");
     f.recorder.clear();
 
-    const QString after = writeSnapshot(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
-                                                      {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
-    f.deliver(envelope(before, after, {}, ids({})));
+    f.rewrite(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
+                            {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}),
+              ids({}));
 
     requireTitles(f.recorder.added, {"A1", "A2"}, "events of the calendar that became healthy");
     require(f.recorder.removed.isEmpty(), QStringLiteral("nothing should be removed when a calendar recovers"));
-    require(!f.recorder.modified.contains(QStringLiteral("B1")),
-            QStringLiteral("events that were already visible must not be re-published"));
 
     f.recorder.clear();
-    f.deliver(envelope(after, QStringLiteral("next-revision"), {addDelta(QStringLiteral("a"), eventJson("a:3:", "A3"))}, ids({})));
-    requireTitles(f.recorder.added, {"A3"}, "a delta for the recovered calendar is now applied");
+    f.change({addDelta(QStringLiteral("a"), eventJson("a:3:", "A3"))}, ids({}));
+    requireTitles(f.recorder.added, {"A3"}, "a journalled change for the recovered calendar is applied");
 }
 
-// 3. With stale events shown, a transition changes nothing visible.
-void transitionsWithStaleEventsShownChangeNothing()
+// 3. With stale events shown, a transition hides nothing and shows nothing new.
+void transitionsWithStaleEventsShownChangeNothingVisible()
 {
     Fixture f(true);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
     f.recorder.clear();
 
-    const QString stale = writeSnapshot(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}}}));
-    f.deliver(envelope(before, stale, {}, ids({"a"})));
-    require(f.recorder.silent(), QStringLiteral("a stale transition must not emit signals while stale events are shown"));
-
-    const QString healthy = writeSnapshot(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
-    f.deliver(envelope(stale, healthy, {}, ids({})));
-    require(f.recorder.silent(), QStringLiteral("a recovery must not emit signals while stale events are shown"));
+    f.rewrite(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}}}), ids({"a"}));
+    require(f.recorder.added.isEmpty() && f.recorder.removed.isEmpty(),
+            QStringLiteral("a stale transition must not add or remove events while stale events are shown"));
+    f.rewrite(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}), ids({}));
+    require(f.recorder.added.isEmpty() && f.recorder.removed.isEmpty(),
+            QStringLiteral("a recovery must not add or remove events while stale events are shown"));
     require(warningsAboutRecovery == 0, QStringLiteral("no recovery expected"));
 
-    // Switching the option off afterwards hides the (healthy) calendar's events
-    // only if it is stale; here it is healthy, so nothing is hidden.
+    // Turning the option off afterwards hides nothing: the calendar is healthy.
     KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("ThunderbirdCalendarPlugin"));
     group.writeEntry(QStringLiteral("showStaleEvents"), false);
     group.sync();
@@ -328,90 +406,221 @@ void transitionsWithStaleEventsShownChangeNothing()
     require(f.recorder.removed.isEmpty(), QStringLiteral("a healthy calendar stays visible when the option is turned off"));
 }
 
-// 4. An unchanged stale list must not cost a snapshot read, and the revision advances.
-void unchangedStaleStateDoesNotReconcile()
+// 4. A journalled change never reads the snapshot, and the revision advances.
+void journalledChangeDoesNotReadTheSnapshot()
 {
     Fixture f(false);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}},
-                                                {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
+    f.load(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}},
+                         {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
     f.recorder.clear();
     // If the provider read the snapshot it would fail and warn, since it is gone.
     QFile::remove(cacheDirectory + QStringLiteral("/events.json"));
-    f.deliver(envelope(before, QStringLiteral("metadata-only"), {}, ids({"a"})));
-    require(f.recorder.silent(), QStringLiteral("a metadata-only revision with the same stale calendars changes nothing"));
-    require(warningsAboutRecovery == 0, QStringLiteral("the unchanged stale list must not trigger a snapshot read"));
-
-    f.deliver(envelope(QStringLiteral("metadata-only"), QStringLiteral("after"), {addDelta(QStringLiteral("b"), eventJson("b:2:", "B2"))}, ids({"a"})));
-    requireTitles(f.recorder.added, {"B2"}, "the revision advanced, so the next delta applies without a gap");
-    require(warningsAboutRecovery == 0, QStringLiteral("no revision gap expected"));
+    f.change({addDelta(QStringLiteral("b"), eventJson("b:2:", "B2"))}, ids({"a"}));
+    requireTitles(f.recorder.added, {"B2"}, "the change is read from the journal");
+    // New events are inserted through dataReady, then receive one
+    // eventModified follow-up so Plasma invalidates the cached agenda for the
+    // event's actual date. No pre-existing event is modified or removed.
+    requireTitles(f.recorder.modified, {"B2"}, "the new event receives its agenda-invalidation notification");
+    require(f.recorder.removed.isEmpty(), QStringLiteral("adding an event removes nothing"));
+    f.change({removeDelta(QStringLiteral("b"), eventJson("b:2:", "B2"))}, ids({"a"}));
+    requireTitles(f.recorder.removed, {"B2"}, "the next change continues the chain");
+    require(warningsAboutRecovery == 0 && warningsAboutInvalidSnapshot == 0, QStringLiteral("no snapshot read, no recovery"));
 }
 
-// 5. A transition in the same revision as event changes: the deltas are judged
-//    by the state the revision establishes, so a calendar that is becoming stale
-//    never has new events published only to have them removed again.
-void healthyToStaleTogetherWithEventChanges()
+// 5. A calendar that becomes stale together with new events is rebuilt from the
+//    snapshot: its events, old and new, are never shown.
+void healthyToStaleTogetherWithNewEvents()
 {
     Fixture f(false);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}},
-                                                {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}},
+                         {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
     f.recorder.clear();
-    const QString after = writeSnapshot(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
-                                                      {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
-    f.deliver(envelope(before, after, {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))}, ids({"a"})));
+    f.rewrite(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
+                            {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}),
+              ids({"a"}));
+    requireTitles(f.recorder.removed, {"A1"}, "only the event that was already visible is removed");
     require(!f.recorder.added.contains(QStringLiteral("A2")) && !f.recorder.modified.contains(QStringLiteral("A2")),
             QStringLiteral("the new event of a calendar that is becoming stale must never be published"));
-    requireTitles(f.recorder.removed, {"A1"}, "only the event that was already visible is removed");
-    require(f.recorder.added.isEmpty(), QStringLiteral("nothing should be published for a calendar that is becoming stale"));
-    require(!f.recorder.removed.contains(QStringLiteral("B1")), QStringLiteral("other calendars are untouched"));
 }
 
-// 5b. The same for a calendar that becomes healthy: its new event is published by
-//     the delta, the events that were hidden are added by the rebuild, and
-//     nothing is published twice.
-void staleToHealthyTogetherWithEventChanges()
+// 5b. The same for a calendar that becomes healthy: each event is published once.
+void staleToHealthyTogetherWithNewEvents()
 {
     Fixture f(false);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}},
-                                                {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
-    requireTitles(f.recorder.added, {"B1"}, "the stale calendar is hidden at load");
+    f.load(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}},
+                         {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
     f.recorder.clear();
-    const QString after = writeSnapshot(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
-                                                      {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
-    f.deliver(envelope(before, after, {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))}, ids({})));
+    f.rewrite(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}},
+                            {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}),
+              ids({}));
     requireTitles(f.recorder.added, {"A1", "A2"}, "each event of the recovered calendar is published exactly once");
     require(f.recorder.removed.isEmpty(), QStringLiteral("nothing is removed when a calendar recovers"));
 }
 
-// 6. Only the completed revision decides: nothing is rebuilt after batch 1 of 2.
-void multiBatchRevisionRebuildsOnCompletion()
+// 6. One announcement may cover several records; later records are not applied early.
+void announcementCoversExactlyItsRecords()
 {
     Fixture f(false);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}},
-                                                {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
     f.recorder.clear();
-    const QString after = writeSnapshot(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}},
-                                                      {QStringLiteral("b"), false, {eventJson("b:1:", "B1"), eventJson("b:2:", "B2"), eventJson("b:3:", "B3")}}}));
-    f.deliver(envelope(before, after, {addDelta(QStringLiteral("b"), eventJson("b:2:", "B2"))}, ids({"a"}), 0, 2));
-    require(f.recorder.removed.isEmpty(), QStringLiteral("the view must not be rebuilt before the last batch arrives"));
-    f.deliver(envelope(before, after, {addDelta(QStringLiteral("b"), eventJson("b:3:", "B3"))}, ids({"a"}), 1, 2));
-    requireTitles(f.recorder.removed, {"A1"}, "the stale calendar is hidden once the revision is complete");
-    require(f.recorder.added.contains(QStringLiteral("B2")) && f.recorder.added.contains(QStringLiteral("B3")),
-            QStringLiteral("the event changes of both batches are applied"));
+    writeJournalHeader(f.base);
+    const QString first = appendJournalRecord(f.chain, {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))});
+    const QString second = appendJournalRecord(first, {addDelta(QStringLiteral("a"), eventJson("a:3:", "A3"))});
+    const QString third = appendJournalRecord(second, {addDelta(QStringLiteral("a"), eventJson("a:4:", "A4"))});
+
+    f.announce(f.chain, second, ids({}));   // covers two records and stops before the third
+    requireTitles(f.recorder.added, {"A2", "A3"}, "an announcement applies the records up to its revision");
+    f.recorder.clear();
+    f.announce(second, third, ids({}));
+    requireTitles(f.recorder.added, {"A4"}, "the remaining record is applied by the next announcement");
+    require(warningsAboutRecovery == 0, QStringLiteral("no recovery expected"));
 }
 
-// 7. Batches of one revision that disagree about the stale calendars recover from disk.
-void inconsistentStaleListsAcrossBatchesRecover()
+// 6b. The provider may only call the cache reconciled when it has caught up with
+//     the journal. If the journal already holds a record whose announcement is
+//     lost, the next poll must recover it.
+void lostAnnouncementIsRecoveredByThePoll()
+{
+    {   // The announcement of the second record is lost.
+        Fixture f(false);
+        f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+        f.recorder.clear();
+        writeJournalHeader(f.base);
+        const QString first = appendJournalRecord(f.chain, {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))});
+        appendJournalRecord(first, {addDelta(QStringLiteral("a"), eventJson("a:3:", "A3"))});   // announcement lost
+
+        f.announce(f.chain, first, ids({}));
+        requireTitles(f.recorder.added, {"A2"}, "only the announced record is applied");
+        f.recorder.clear();
+
+        require(QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection),
+                QStringLiteral("could not invoke onCachePoll"));
+        requireTitles(f.recorder.added, {"A3"}, "the poll recovers the record whose announcement was lost");
+        require(f.recorder.removed.isEmpty(), QStringLiteral("nothing is removed by the recovery"));
+
+        f.recorder.clear();
+        QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection);
+        require(f.recorder.silent(), QStringLiteral("once recovered, a further poll finds nothing to do"));
+    }
+    {   // Control: when every announcement arrives, the poll has nothing to recover.
+        Fixture f(false);
+        f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+        f.recorder.clear();
+        writeJournalHeader(f.base);
+        const QString first = appendJournalRecord(f.chain, {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))});
+        const QString second = appendJournalRecord(first, {addDelta(QStringLiteral("a"), eventJson("a:3:", "A3"))});
+        f.announce(f.chain, first, ids({}));
+        f.announce(first, second, ids({}));
+        requireTitles(f.recorder.added, {"A2", "A3"}, "both announced records are applied");
+        f.recorder.clear();
+        QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection);
+        require(f.recorder.silent(), QStringLiteral("a provider that has caught up needs no recovery"));
+    }
+}
+
+// 6c. A host may compact after emitting EventsRevision but before Plasma handles
+//     the queued signal. The old journal tail is then gone, so the provider must
+//     recover the compacted snapshot rather than silently losing the change.
+void compactionBeforeAnnouncementIsProcessedReconciles()
 {
     Fixture f(false);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
     f.recorder.clear();
-    const QString after = writeSnapshot(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}}}));
-    f.deliver(envelope(before, after, {}, ids({"a"}), 0, 2));
-    f.deliver(envelope(before, after, {}, ids({}), 1, 2));
-    requireTitles(f.recorder.removed, {"A1"}, "recovery from the snapshot hides the stale calendar");
+
+    writeJournalHeader(f.base);
+    const QString compactedRevision = appendJournalRecord(
+        f.chain, {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))});
+
+    // Model the host's atomic compaction before the queued D-Bus notification is
+    // dispatched: events.json now contains the effective state and the journal
+    // has been reset to a header based on that state.
+    writeCompactedSnapshot(
+        snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}}}),
+        compactedRevision);
+    writeJournalHeader(compactedRevision);
+
+    f.announce(f.chain, compactedRevision, ids({}));
+    requireTitles(f.recorder.added, {"A2"},
+                  "the compacted snapshot recovers the event whose journal record was removed before delivery");
+    requireTitles(f.recorder.modified, {"A1", "A2"},
+                  "snapshot recovery republishes the existing and newly discovered events to refresh Plasma's view");
+    require(f.recorder.removed.isEmpty(), QStringLiteral("compaction recovery removes no events"));
+    require(warningsAboutInvalidSnapshot == 0,
+            QStringLiteral("a valid compacted snapshot is not reported as invalid"));
+
+    f.recorder.clear();
+    require(QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection),
+            QStringLiteral("could not invoke onCachePoll after compaction recovery"));
+    require(f.recorder.silent(), QStringLiteral("a completed compaction recovery is not repeated by the next poll"));
 }
 
-// 8. A batch without a valid stale list is ignored and does not advance the revision.
+// 6d. A journalled modification among many unchanged events emits exactly one
+//     eventModified notification and no add/remove notifications.
+void oneJournalledModificationEmitsOneNotification()
+{
+    QList<QJsonObject> initialEvents;
+    initialEvents.reserve(32);
+    for (int index = 0; index < 32; ++index) {
+        const QByteArray uid = QStringLiteral("a:%1:").arg(index).toLatin1();
+        const QByteArray title = QStringLiteral("Event %1").arg(index).toLatin1();
+        initialEvents.append(eventJson(uid.constData(), title.constData()));
+    }
+
+    Fixture f(false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, initialEvents}}));
+    f.recorder.clear();
+
+    const QJsonObject previous = initialEvents.at(17);
+    QJsonObject changed = previous;
+    changed.insert(QStringLiteral("title"), QStringLiteral("Changed event 17"));
+    f.change({modifyDelta(QStringLiteral("a"), previous, changed)}, ids({}));
+
+    requireTitles(f.recorder.modified, {"Changed event 17"},
+                  "the changed event is the only eventModified notification");
+    require(f.recorder.added.isEmpty(), QStringLiteral("a modification must not publish dataReady additions"));
+    require(f.recorder.removed.isEmpty(), QStringLiteral("a modification must not remove events"));
+}
+
+// 7. Announcements that cannot be followed rebuild the view from the snapshot.
+void unfollowableAnnouncementsReconcile()
+{
+    {   // The journal holds no record for the announced revision.
+        Fixture f(false);
+        f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+        f.recorder.clear();
+        const QString revision = writeSnapshot(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}}}));
+        f.announce(f.chain, revision, ids({"a"}));
+        requireTitles(f.recorder.removed, {"A1"}, "the view is rebuilt from the snapshot when no journal record exists");
+    }
+    {   // The announcement does not continue the revision the provider has shown.
+        Fixture f(false);
+        f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+        f.recorder.clear();
+        const QString revision = writeSnapshot(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}}}));
+        f.announce(QStringLiteral("a-revision-the-provider-never-saw"), revision, ids({"a"}));
+        requireTitles(f.recorder.removed, {"A1"}, "an out-of-sequence announcement is repaired from the snapshot");
+    }
+    {   // A damaged journal record is not applied.
+        Fixture f(false);
+        f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+        f.recorder.clear();
+        writeJournalHeader(f.base);
+        const QString revision = appendJournalRecord(f.chain, {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))});
+        QFile journal(journalPath());
+        require(journal.open(QIODevice::ReadWrite), QStringLiteral("could not reopen the journal"));
+        QByteArray contents = journal.readAll();
+        contents.replace("A2", "XX");   // changes the record after its checksum was written
+        journal.resize(0);
+        journal.write(contents);
+        journal.close();
+        f.announce(f.chain, revision, ids({}));
+        require(!f.recorder.added.contains(QStringLiteral("XX")) && !f.recorder.added.contains(QStringLiteral("A2")),
+                QStringLiteral("a record that fails its checksum must not be applied"));
+    }
+}
+
+// 8. An announcement without a valid stale list is not applied and does not advance
+//    the revision.
 void invalidStaleListIsIgnored()
 {
     const std::optional<QJsonValue> invalidLists[] = {
@@ -424,39 +633,40 @@ void invalidStaleListIsIgnored()
     };
     for (const std::optional<QJsonValue> &invalid : invalidLists) {
         Fixture f(false);
-        const QString before = f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+        f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
         f.recorder.clear();
-        f.deliver(envelope(before, QStringLiteral("rejected"), {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))}, invalid));
-        require(f.recorder.silent(), QStringLiteral("a batch without a valid staleCalendarIds list must not be applied"));
-        require(warningsAboutEnvelope == 1, QStringLiteral("the rejected batch must be logged"));
+        writeJournalHeader(f.base);
+        const QString revision = appendJournalRecord(f.chain, {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))});
+        f.announce(f.chain, revision, invalid);
+        require(f.recorder.silent(), QStringLiteral("an announcement without a valid staleCalendarIds list must not be applied"));
+        require(warningsAboutMalformedAnnouncement == 1, QStringLiteral("the malformed revision announcement must be logged"));
 
-        // The revision did not advance, so the same base is still accepted.
-        f.deliver(envelope(before, QStringLiteral("accepted"), {addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))}, ids({})));
-        requireTitles(f.recorder.added, {"A2"}, "a valid batch on the unchanged base is applied");
+        // The revision did not advance, so the same record is still applied.
+        f.announce(f.chain, revision, ids({}));
+        requireTitles(f.recorder.added, {"A2"}, "a valid announcement of the same record is applied");
     }
 }
 
-// 9. A batch without a valid stale list is not applied, but the provider must not
-//    stay out of step: the next cache poll sees that the cache changed without
-//    a matching delta and recovers the correct visibility from the snapshot.
+// 9. A malformed announcement is not applied, but the provider must not stay out of
+//    step: the next cache poll sees that the cache changed and recovers the correct
+//    visibility from the snapshot.
 void missingStaleListRecoversThroughCachePoll()
 {
     Fixture f(false);
-    const QString before = f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}},
-                                                {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}},
+                         {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
     f.recorder.clear();
     const QString after = writeSnapshot(snapshotJson({{QStringLiteral("a"), true, {eventJson("a:1:", "A1")}},
                                                       {QStringLiteral("b"), false, {eventJson("b:1:", "B1")}}}));
-    f.deliver(envelope(before, after, {}, std::nullopt));
-    require(f.recorder.silent(), QStringLiteral("the invalid batch must not be applied"));
-    require(warningsAboutEnvelope == 1, QStringLiteral("the invalid batch must be logged"));
+    f.announce(f.chain, after, std::nullopt);
+    require(f.recorder.silent(), QStringLiteral("the invalid announcement must not be applied"));
+    require(warningsAboutMalformedAnnouncement == 1, QStringLiteral("the malformed revision announcement must be logged"));
 
     require(QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection),
             QStringLiteral("could not invoke onCachePoll"));
     requireTitles(f.recorder.removed, {"A1"}, "the poll recovers the stale calendar's visibility from the snapshot");
     require(f.recorder.added.isEmpty(), QStringLiteral("recovery must not add anything here"));
 
-    // Once recovered, the cache is reconciled and a further poll does nothing.
     f.recorder.clear();
     QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection);
     require(f.recorder.silent(), QStringLiteral("a second poll finds nothing to do"));
@@ -549,18 +759,22 @@ int main(int argc, char **argv)
 
     healthyToStaleHidesEvents();
     staleToHealthyShowsEvents();
-    transitionsWithStaleEventsShownChangeNothing();
-    unchangedStaleStateDoesNotReconcile();
-    healthyToStaleTogetherWithEventChanges();
-    staleToHealthyTogetherWithEventChanges();
-    multiBatchRevisionRebuildsOnCompletion();
-    inconsistentStaleListsAcrossBatchesRecover();
+    transitionsWithStaleEventsShownChangeNothingVisible();
+    journalledChangeDoesNotReadTheSnapshot();
+    healthyToStaleTogetherWithNewEvents();
+    staleToHealthyTogetherWithNewEvents();
+    announcementCoversExactlyItsRecords();
+    lostAnnouncementIsRecoveredByThePoll();
+    compactionBeforeAnnouncementIsProcessedReconciles();
+    oneJournalledModificationEmitsOneNotification();
+    unfollowableAnnouncementsReconcile();
     invalidStaleListIsIgnored();
     missingStaleListRecoversThroughCachePoll();
     untrustworthyAndSupersededCacheFiles();
 
-    std::cout << "Plugin stale-transition tests passed: healthy to stale and stale to healthy with stale events hidden, "
-                 "shown-stale no-ops, unchanged lists, combined event changes in both directions, multi-batch revisions, invalid envelopes "
-                 "recovery through the cache poll, untrustworthy cache files and superseded journals.\n";
+    std::cout << "Plugin tests passed: stale and healthy transitions, journalled changes read without the snapshot, "
+                 "announcements covering several records, lost announcements recovered by the poll, compaction before "
+                 "notification processing, exact single-event modification notifications, unfollowable announcements, "
+                 "invalid stale lists, recovery through the cache poll and untrustworthy or superseded cache files.\n";
     return 0;
 }

@@ -23,7 +23,7 @@ public:
 
 private Q_SLOTS:
     void onEventsChanged();
-    void onEventsDelta(const QString &json);
+    void onEventsRevision(const QString &json);
     void onConfigurationChanged();
     void onCachePoll();
 
@@ -58,6 +58,7 @@ private:
     // Recovery needs that, because it cannot know what changed; a calendar-state
     // change only adds or removes events and does not.
     void reconcileFromSnapshot(const QString &reason, bool republishUnchanged = true);
+    void applyDeltasToView(const QJsonArray &deltas, const QSet<QString> &staleIds, const QString &origin);
     bool isCalendarSelected(const QString &calendarId) const;
     // The same decision against an explicit set of stale calendars, so that the
     // deltas of a revision can be judged by the state the revision establishes.
@@ -83,8 +84,6 @@ private:
     bool m_hasPreviousDateRangeRequest = false;
     QSet<QString> m_selectedCalendarIds;
     QSet<QString> m_staleCalendarIds;
-    // Stale calendars reported by the delta revision that is being applied.
-    QSet<QString> m_pendingStaleCalendarIds;
     // Keep only the UIDs currently published to Plasma, not a second copy of
     // EventData. This small index allows an authoritative snapshot/journal
     // reconciliation after a missed D-Bus revision without duplicating events.
@@ -96,11 +95,4 @@ private:
     bool m_selectionInitialized = false;
     bool m_showStaleEvents = true;
     QString m_loadedRevision;
-    QString m_pendingRevision;
-    QString m_pendingPreviousRevision;
-    QSet<int> m_receivedDeltaBatches;
-    int m_pendingBatchCount = 0;
-    quint64 m_pendingRevisionEventRemovedSignals = 0;
-    quint64 m_pendingRevisionEventModifiedSignals = 0;
-    quint64 m_pendingRevisionDataReadyEvents = 0;
 };

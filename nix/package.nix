@@ -9,7 +9,8 @@
 
 stdenv.mkDerivation {
   pname = "thunderbird-plasma-calendar";
-  version = "0.9.0";
+  # The VERSION file is the single source of truth (see docs/DEVELOPMENT.md).
+  version = lib.fileContents ../VERSION;
   src = lib.cleanSourceWith {
     # cleanSource drops .git, result symlinks and editor backups so that
     # unrelated changes do not alter the derivation.
@@ -43,7 +44,7 @@ stdenv.mkDerivation {
   cmakeGenerator = "Ninja";
 
   # The test programs are for development, and are neither built nor run when
-  # packaging. Run them from a development checkout (see the README).
+  # packaging. Run them from a development checkout (see docs/DEVELOPMENT.md).
   cmakeFlags = [ "-DBUILD_TESTING=OFF" ];
   doCheck = false;
 
