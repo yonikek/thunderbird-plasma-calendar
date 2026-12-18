@@ -17,6 +17,7 @@
 #include <QDebug>
 #include <QFile>
 #include <QFileInfo>
+#include <QMetaObject>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -25,6 +26,7 @@
 #include <QMultiHash>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QThread>
 #include <QTime>
 #include <QTimer>
 
@@ -40,9 +42,22 @@ namespace
 using ThunderbirdCalendar::BusInterface;
 using ThunderbirdCalendar::BusPath;
 using ThunderbirdCalendar::MaxJournalBytes;
+using ThunderbirdCalendar::MaxSnapshotBytes;
 using ThunderbirdCalendar::journalCachePath;
 using ThunderbirdCalendar::snapshotCachePath;
 constexpr auto ConfigGroupName = "ThunderbirdCalendarPlugin";
+
+// Cache monitoring. With working file-system notifications the timer is only a
+// safety net; it runs at the fast interval while notifications are unavailable
+// or a failed read waits for its retry.
+constexpr int FastPollIntervalMs = 2000;
+constexpr int FallbackPollIntervalMs = 30000;
+// A notification starts one check this long afterwards, so a burst of journal
+// writes costs one check, and the D-Bus announcement that normally follows the
+// write has time to arrive first.
+constexpr int WatchDebounceMs = 1000;
+// Announcements that arrive while a load runs are kept for the moment it ends.
+constexpr qsizetype MaxDeferredAnnouncements = 64;
 
 QString fileFingerprint(const QString &path)
 {
@@ -69,12 +84,6 @@ QSet<QString> eventUids(const QMultiHash<QDate, CalendarEvents::EventData> &even
         result.insert(it.value().uid());
     }
     return result;
-}
-
-bool showStaleEventsFromConfig()
-{
-    const KConfigGroup group = KSharedConfig::openConfig()->group(QString::fromLatin1(ConfigGroupName));
-    return group.readEntry(QStringLiteral("showStaleEvents"), true);
 }
 
 
@@ -194,22 +203,19 @@ bool toEventData(const QJsonObject &source, const QString &calendarColor,
     return true;
 }
 
-QSet<QString> selectionFromConfig(const QJsonArray &calendars, bool *hasExplicitSelection)
+// A selection saved in the settings applies as saved. Without one, every
+// calendar of the snapshot is selected. Pure, so a worker thread can run it.
+QSet<QString> selectionFor(bool hasExplicitSelection, const QSet<QString> &configured,
+                           const QJsonArray &calendars)
 {
-    const KConfigGroup group = KSharedConfig::openConfig()->group(QString::fromLatin1(ConfigGroupName));
-    *hasExplicitSelection = group.hasKey(QStringLiteral("calendars"));
+    if (hasExplicitSelection) {
+        return configured;
+    }
     QSet<QString> selected;
-    if (*hasExplicitSelection) {
-        const QStringList configured = group.readEntry(QStringLiteral("calendars"), QStringList());
-        for (const QString &id : configured) {
+    for (const QJsonValue &value : calendars) {
+        const QString id = value.toObject().value(QStringLiteral("id")).toString();
+        if (!id.isEmpty()) {
             selected.insert(id);
-        }
-    } else {
-        for (const QJsonValue &value : calendars) {
-            const QString id = value.toObject().value(QStringLiteral("id")).toString();
-            if (!id.isEmpty()) {
-                selected.insert(id);
-            }
         }
     }
     return selected;
@@ -222,6 +228,18 @@ QJsonObject readSnapshot(QString *error = nullptr)
         if (error) {
             *error = file.errorString();
         }
+        return {};
+    }
+    // Decide from the size alone, before reading anything: a file this large
+    // is not a snapshot the host wrote.
+    if (file.size() > MaxSnapshotBytes) {
+        const QString message = QStringLiteral("the snapshot is %1 bytes, above the limit of %2 bytes")
+                                    .arg(file.size())
+                                    .arg(MaxSnapshotBytes);
+        if (error) {
+            *error = message;
+        }
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: refusing to use an invalid snapshot or event journal:" << message;
         return {};
     }
     QJsonParseError parseError{};
@@ -306,15 +324,85 @@ ThunderbirdCalendarEventsPlugin::ThunderbirdCalendarEventsPlugin(QObject *parent
     m_cacheRetryClock.start();
     m_dateRangeRequestClock.start();
 
+    // Loads run on one background thread at low priority.
+    m_loadPool.setMaxThreadCount(1);
+    m_loadPool.setThreadPriority(QThread::LowPriority);
+
     // D-Bus signals are normally immediate, but a plugin can be starting,
-    // reloading or briefly disconnected when a delta is emitted. Poll only
-    // cheap file metadata; read/reconcile the snapshot and journal only when
-    // their size or mtime changes.
-    m_cachePollTimer.setInterval(2000);
+    // reloading or briefly disconnected when a delta is emitted. File-system
+    // notifications on the cache directory and the journal reveal such a miss
+    // within about a second. A slow timer remains as the safety net for lost
+    // notifications; it polls cheap file metadata, and the snapshot and
+    // journal are read and reconciled only when their size or mtime changes.
+    // Where watching is impossible (the cache directory does not exist yet,
+    // or inotify is exhausted) the timer runs at the fast interval instead.
+    m_watchDebounceTimer.setSingleShot(true);
+    m_watchDebounceTimer.setInterval(WatchDebounceMs);
+    connect(&m_watchDebounceTimer, &QTimer::timeout, this, &ThunderbirdCalendarEventsPlugin::onCachePoll);
+    connect(&m_cacheWatcher, &QFileSystemWatcher::fileChanged, this, &ThunderbirdCalendarEventsPlugin::onWatchedPathChanged);
+    connect(&m_cacheWatcher, &QFileSystemWatcher::directoryChanged, this, &ThunderbirdCalendarEventsPlugin::onWatchedPathChanged);
+    ensureCacheWatches();
+    m_cachePollTimer.setInterval(m_cacheWatched ? FallbackPollIntervalMs : FastPollIntervalMs);
     connect(&m_cachePollTimer, &QTimer::timeout, this, &ThunderbirdCalendarEventsPlugin::onCachePoll);
     m_cachePollTimer.start();
-    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: provider initialised; cache polling interval"
-            << m_cachePollTimer.interval() << "ms";
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: provider initialised; cache watched" << m_cacheWatched
+            << "safety-net polling interval" << m_cachePollTimer.interval() << "ms";
+}
+
+ThunderbirdCalendarEventsPlugin::~ThunderbirdCalendarEventsPlugin()
+{
+    // A running load reads only its own copies, but it posts its result to
+    // this object. Wait for it, so that nothing posts to a destroyed object.
+    m_stopping.store(true);
+    m_loadPool.waitForDone();
+}
+
+bool ThunderbirdCalendarEventsPlugin::hasPendingWork() const
+{
+    return m_loadInFlight || m_pendingLoad.any() || !m_deferredAnnouncements.isEmpty();
+}
+
+void ThunderbirdCalendarEventsPlugin::setSynchronousLoading(bool synchronous)
+{
+    m_synchronousLoading = synchronous;
+}
+
+bool ThunderbirdCalendarEventsPlugin::ensureCacheWatches()
+{
+    const QString directory = ThunderbirdCalendar::cacheDirectory();
+    if (!m_cacheWatcher.directories().contains(directory) && QFileInfo(directory).isDir()) {
+        m_cacheWatcher.addPath(directory);
+    }
+    // The host replaces events.json by a rename, which the directory watch
+    // sees. The journal is appended to in place, which only a watch on the
+    // file sees; watching events.json as well costs nothing and also covers an
+    // in-place edit. A watch ends when its file is replaced or deleted, so add
+    // the watches again whenever they are missing.
+    for (const QString &path : {snapshotCachePath(), journalCachePath()}) {
+        if (!m_cacheWatcher.files().contains(path) && QFileInfo::exists(path)) {
+            m_cacheWatcher.addPath(path);
+        }
+    }
+    m_cacheWatched = m_cacheWatcher.directories().contains(directory);
+    return m_cacheWatched;
+}
+
+void ThunderbirdCalendarEventsPlugin::updatePollInterval()
+{
+    const int interval = (m_cacheWatched && !m_cacheFingerprintTracker.hasFailure())
+        ? FallbackPollIntervalMs
+        : FastPollIntervalMs;
+    if (m_cachePollTimer.interval() != interval) {
+        m_cachePollTimer.setInterval(interval);
+    }
+}
+
+void ThunderbirdCalendarEventsPlugin::onWatchedPathChanged()
+{
+    ensureCacheWatches();
+    if (!m_watchDebounceTimer.isActive()) {
+        m_watchDebounceTimer.start();
+    }
 }
 
 void ThunderbirdCalendarEventsPlugin::loadEventsForDateRange(const QDate &startDate, const QDate &endDate)
@@ -506,7 +594,18 @@ void ThunderbirdCalendarEventsPlugin::onEventsChanged()
 
 void ThunderbirdCalendarEventsPlugin::onCachePoll()
 {
+    ensureCacheWatches();
+    updatePollInterval();
     if (!m_startDate.isValid() || !m_endDate.isValid()) {
+        return;
+    }
+    if (m_loadInFlight) {
+        // The running load settles the fingerprint, as success or failure. A
+        // file may still change while it reads, so look again a moment later
+        // rather than leaving that to the slow timer.
+        if (!m_watchDebounceTimer.isActive()) {
+            m_watchDebounceTimer.start();
+        }
         return;
     }
     const QString fingerprint = cacheFingerprint();
@@ -523,96 +622,301 @@ void ThunderbirdCalendarEventsPlugin::onConfigurationChanged()
     }
 }
 
-void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
-{
-    constexpr double NanosecondsPerMillisecond = 1000000.0;
-    QElapsedTimer totalTimer;
-    totalTimer.start();
-    QElapsedTimer stageTimer;
-    stageTimer.start();
+// ---------------------------------------------------------------------------
+// Loading the cache
+//
+// Reading and replaying the snapshot (including verifying its digest) and
+// converting its events are the expensive steps. They depend only on the files
+// and on the request, so a worker thread performs them. Everything that touches
+// what Plasma has been shown (the published-UID index, the signals) stays on
+// the main thread, in the apply* functions, which compare the loaded view with
+// the published one at the moment the result arrives.
+//
+// At most one load runs. A request that arrives meanwhile is remembered and
+// runs afterwards; it reads the newest cache state when it starts, so one
+// pending load of each kind is enough. A revision announcement that arrives
+// meanwhile is deferred until the load has been applied, because it describes
+// a change to the very view the load is about to replace.
+// ---------------------------------------------------------------------------
 
-    QString error;
+ThunderbirdCalendarEventsPlugin::ViewConfig ThunderbirdCalendarEventsPlugin::readViewConfig()
+{
+    const KConfigGroup group = KSharedConfig::openConfig()->group(QString::fromLatin1(ConfigGroupName));
+    ViewConfig config;
+    config.hasExplicitSelection = group.hasKey(QStringLiteral("calendars"));
+    if (config.hasExplicitSelection) {
+        const QStringList configured = group.readEntry(QStringLiteral("calendars"), QStringList());
+        for (const QString &id : configured) {
+            config.configuredCalendars.insert(id);
+        }
+    }
+    config.showStaleEvents = group.readEntry(QStringLiteral("showStaleEvents"), true);
+    return config;
+}
+
+// Runs on the worker thread (or inline in synchronous mode). It must not touch
+// the plugin's state, KConfig or anything else bound to the main thread.
+ThunderbirdCalendarEventsPlugin::LoadedView ThunderbirdCalendarEventsPlugin::loadView(
+    const LoadRequest &request, const std::atomic_bool &stopping)
+{
+    QElapsedTimer total;
+    total.start();
+    QElapsedTimer stage;
+    stage.start();
+
+    LoadedView view;
+    view.request = request;
     // Stat the cache before reading it: anything written while it is being
     // read then leaves a different fingerprint behind for the poll to find.
-    const QString fingerprint = cacheFingerprint();
-    const QJsonObject snapshot = readSnapshot(&error);
-    const qint64 snapshotReadNs = stageTimer.nsecsElapsed();
-    if (snapshot.isEmpty() && !error.isEmpty()) {
-        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication for" << source
-                   << "cannot read the calendar snapshot:" << error;
-        // Keep the previous fingerprint. onCachePoll() must retry this failed
-        // read even when the files do not change again.
-        m_cacheFingerprintTracker.markFailed(fingerprint, m_cacheRetryClock.elapsed());
-        return;
+    view.fingerprint = cacheFingerprint();
+    if (stopping.load()) {
+        view.error = QStringLiteral("the provider is shutting down");
+        return view;
     }
-    stageTimer.start();
-    const QJsonArray calendars = snapshot.value(QStringLiteral("calendars")).toArray();
-    m_selectedCalendarIds = selectionFromConfig(calendars, &m_hasExplicitSelection);
-    m_staleCalendarIds = staleCalendarIds(calendars);
-    m_showStaleEvents = showStaleEventsFromConfig();
-    m_selectionInitialized = true;
-    m_loadedRevision = snapshot.isEmpty() ? QString() : revisionForSnapshot(snapshot);
-    const qint64 selectionAndRevisionNs = stageTimer.nsecsElapsed();
 
-    stageTimer.start();
-    const auto events = eventsForCalendars(calendars, m_selectedCalendarIds, m_startDate, m_endDate,
-                                           nullptr, m_showStaleEvents);
-    const qint64 eventSelectionAndConversionNs = stageTimer.nsecsElapsed();
+    QString error;
+    const QJsonObject snapshot = readSnapshot(&error);
+    view.snapshotReadNs = stage.nsecsElapsed();
+    if (snapshot.isEmpty()) {
+        view.error = error.isEmpty() ? QStringLiteral("the snapshot is empty") : error;
+        view.totalNs = total.nsecsElapsed();
+        return view;
+    }
+    view.snapshotUsable = true;
 
-    stageTimer.start();
-    m_publishedEventUids = eventUids(events);
-    const qint64 publishedUidIndexNs = stageTimer.nsecsElapsed();
-    m_cacheFingerprintTracker.markReconciled(fingerprint);
+    stage.start();
+    const QJsonValue calendarsValue = snapshot.value(QStringLiteral("calendars"));
+    view.hasCalendarsArray = calendarsValue.isArray();
+    const QJsonArray calendars = calendarsValue.toArray();
+    view.calendarCount = calendars.size();
+    view.revision = revisionForSnapshot(snapshot);
+    view.hasExplicitSelection = request.config.hasExplicitSelection;
+    view.selectedCalendarIds = selectionFor(request.config.hasExplicitSelection,
+                                            request.config.configuredCalendars, calendars);
+    view.staleCalendarIds = staleCalendarIds(calendars);
+    view.showStaleEvents = request.config.showStaleEvents;
+    view.selectionNs = stage.nsecsElapsed();
 
-    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication preparation for" << source
-            << "snapshot read ms" << (static_cast<double>(snapshotReadNs) / NanosecondsPerMillisecond)
-            << "selection and revision setup ms" << (static_cast<double>(selectionAndRevisionNs) / NanosecondsPerMillisecond)
-            << "event filtering and conversion ms" << (static_cast<double>(eventSelectionAndConversionNs) / NanosecondsPerMillisecond)
-            << "published UID indexing ms" << (static_cast<double>(publishedUidIndexNs) / NanosecondsPerMillisecond)
-            << "events" << events.size()
-            << "revision" << m_loadedRevision;
+    stage.start();
+    view.events = eventsForCalendars(calendars, view.selectedCalendarIds, request.startDate,
+                                     request.endDate, nullptr, view.showStaleEvents);
+    view.conversionNs = stage.nsecsElapsed();
 
-    SignalEmissionTimings signalTimings;
-    emitDataReady(events, signalTimings);
-    logSignalEmissionTimings(source, signalTimings);
+    stage.start();
+    view.eventUids = eventUids(view.events);
+    view.uidIndexNs = stage.nsecsElapsed();
+    view.totalNs = total.nsecsElapsed();
+    return view;
+}
 
-    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication completion for" << source
-            << "dataReady delivery ms" << (static_cast<double>(signalTimings.dataReadyTotalNs) / NanosecondsPerMillisecond)
-            << "total ms" << (static_cast<double>(totalTimer.nsecsElapsed()) / NanosecondsPerMillisecond)
-            << "events" << events.size()
-            << "revision" << m_loadedRevision;
-
-    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: published date range for" << source
-            << m_startDate << "through" << m_endDate
-            << "calendars" << calendars.size() << "stale calendars" << m_staleCalendarIds.size()
-            << "show stale" << m_showStaleEvents << "events" << events.size()
-            << "revision" << m_loadedRevision;
+void ThunderbirdCalendarEventsPlugin::publishCurrentRange(const QString &source)
+{
+    requestLoad(LoadKind::Publish, source, true);
 }
 
 void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
 {
-    QString error;
-    // Stat the cache before reading it: anything written while it is being
-    // read then leaves a different fingerprint behind for the poll to find.
-    const QString fingerprint = cacheFingerprint();
-    const QJsonObject snapshot = readSnapshot(&error);
-    if (snapshot.isEmpty() || !snapshot.value(QStringLiteral("calendars")).isArray()) {
-        // Do not discard the current selection/revision or cache fingerprint
-        // when the cache is temporarily unavailable. The unchanged fingerprint
-        // must be retried by the next poll rather than suppressing recovery.
-        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: cannot reconcile calendar selection; snapshot is unavailable:" << error;
-        m_cacheFingerprintTracker.markFailed(fingerprint, m_cacheRetryClock.elapsed());
+    requestLoad(LoadKind::Selection, QStringLiteral("calendar configuration change"), true);
+}
+
+void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reason, bool republishUnchanged)
+{
+    requestLoad(LoadKind::Reconcile, reason, republishUnchanged);
+}
+
+void ThunderbirdCalendarEventsPlugin::requestLoad(LoadKind kind, const QString &reason, bool republishUnchanged)
+{
+    if (m_loadInFlight) {
+        switch (kind) {
+        case LoadKind::Publish:
+            m_pendingLoad.publish = true;
+            m_pendingLoad.publishReason = reason;
+            break;
+        case LoadKind::Selection:
+            m_pendingLoad.selection = true;
+            break;
+        case LoadKind::Reconcile:
+            m_pendingLoad.reconcile = true;
+            m_pendingLoad.republishUnchanged = m_pendingLoad.republishUnchanged || republishUnchanged;
+            m_pendingLoad.reconcileReason = reason;
+            break;
+        }
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: queued a load behind the running one:" << reason;
         return;
     }
 
-    const QJsonArray calendars = snapshot.value(QStringLiteral("calendars")).toArray();
-    bool newHasExplicitSelection = false;
-    const QSet<QString> newSelected = selectionFromConfig(calendars, &newHasExplicitSelection);
-    const QSet<QString> newStaleIds = staleCalendarIds(calendars);
-    const bool newShowStale = showStaleEventsFromConfig();
-    const auto newEvents = eventsForCalendars(calendars, newSelected, m_startDate, m_endDate,
-                                               nullptr, newShowStale);
-    const QSet<QString> newUids = eventUids(newEvents);
+    LoadRequest request;
+    request.kind = kind;
+    request.reason = reason;
+    request.republishUnchanged = republishUnchanged;
+    request.startDate = m_startDate;
+    request.endDate = m_endDate;
+    request.config = readViewConfig();
+    startLoad(request);
+}
+
+// Starts the next queued load, if any. Returns true when a load is running
+// afterwards, or ran to completion inline.
+bool ThunderbirdCalendarEventsPlugin::startPendingLoad()
+{
+    if (m_loadInFlight) {
+        return true;
+    }
+    if (!m_pendingLoad.any()) {
+        return false;
+    }
+
+    LoadRequest request;
+    request.startDate = m_startDate;
+    request.endDate = m_endDate;
+    request.config = readViewConfig();
+    // A range request goes first: Plasma is waiting for its events. Reconciling
+    // covers a selection change as well. Whatever stays queued runs afterwards
+    // and finds nothing to do if the earlier load already caught up.
+    if (m_pendingLoad.publish) {
+        request.kind = LoadKind::Publish;
+        request.reason = m_pendingLoad.publishReason;
+        m_pendingLoad.publish = false;
+    } else if (m_pendingLoad.reconcile) {
+        request.kind = LoadKind::Reconcile;
+        request.reason = m_pendingLoad.reconcileReason;
+        request.republishUnchanged = m_pendingLoad.republishUnchanged;
+        m_pendingLoad.reconcile = false;
+        m_pendingLoad.republishUnchanged = false;
+        m_pendingLoad.selection = false;
+    } else {
+        request.kind = LoadKind::Selection;
+        request.reason = QStringLiteral("calendar configuration change");
+        m_pendingLoad.selection = false;
+    }
+    startLoad(request);
+    return true;
+}
+
+void ThunderbirdCalendarEventsPlugin::startLoad(const LoadRequest &request)
+{
+    if (m_synchronousLoading) {
+        onLoadFinished(loadView(request, m_stopping));
+        return;
+    }
+    m_loadInFlight = true;
+    m_loadPool.start([this, request]() {
+        const LoadedView view = loadView(request, m_stopping);
+        if (m_stopping.load()) {
+            return;
+        }
+        QMetaObject::invokeMethod(this, [this, view]() { onLoadFinished(view); }, Qt::QueuedConnection);
+    });
+}
+
+void ThunderbirdCalendarEventsPlugin::onLoadFinished(const LoadedView &view)
+{
+    // Clear the flag first: a receiver of the signals emitted below may make a
+    // request of its own, which must then start rather than queue.
+    m_loadInFlight = false;
+    applyLoadedView(view);
+    updatePollInterval();
+    if (!startPendingLoad()) {
+        drainDeferredAnnouncements();
+    }
+}
+
+void ThunderbirdCalendarEventsPlugin::applyLoadedView(const LoadedView &view)
+{
+    constexpr double NanosecondsPerMillisecond = 1000000.0;
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: load finished for" << view.request.reason
+            << "worker total ms" << (static_cast<double>(view.totalNs) / NanosecondsPerMillisecond)
+            << "snapshot read ms" << (static_cast<double>(view.snapshotReadNs) / NanosecondsPerMillisecond)
+            << "selection and revision setup ms" << (static_cast<double>(view.selectionNs) / NanosecondsPerMillisecond)
+            << "event filtering and conversion ms" << (static_cast<double>(view.conversionNs) / NanosecondsPerMillisecond)
+            << "published UID indexing ms" << (static_cast<double>(view.uidIndexNs) / NanosecondsPerMillisecond);
+
+    if (view.request.startDate != m_startDate || view.request.endDate != m_endDate) {
+        // Plasma asked for another range while this loaded; the publication
+        // queued for that request follows, and the events of this one would
+        // be for a range Plasma no longer shows.
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: discarding a load for the range"
+                << view.request.startDate << "through" << view.request.endDate
+                << "because" << m_startDate << "through" << m_endDate << "was requested meanwhile";
+        return;
+    }
+
+    switch (view.request.kind) {
+    case LoadKind::Publish:
+        applyPublishedView(view);
+        break;
+    case LoadKind::Selection:
+        applySelectionView(view);
+        break;
+    case LoadKind::Reconcile:
+        applyReconciledView(view);
+        break;
+    }
+}
+
+void ThunderbirdCalendarEventsPlugin::applyPublishedView(const LoadedView &view)
+{
+    constexpr double NanosecondsPerMillisecond = 1000000.0;
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+    const QString &source = view.request.reason;
+
+    if (!view.snapshotUsable) {
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication for" << source
+                   << "cannot read the calendar snapshot:" << view.error;
+        // Keep the previous fingerprint. onCachePoll() must retry this failed
+        // read even when the files do not change again.
+        m_cacheFingerprintTracker.markFailed(view.fingerprint, m_cacheRetryClock.elapsed());
+        return;
+    }
+
+    m_selectedCalendarIds = view.selectedCalendarIds;
+    m_hasExplicitSelection = view.hasExplicitSelection;
+    m_staleCalendarIds = view.staleCalendarIds;
+    m_showStaleEvents = view.showStaleEvents;
+    m_selectionInitialized = true;
+    m_loadedRevision = view.revision;
+    m_publishedEventUids = view.eventUids;
+    m_cacheFingerprintTracker.markReconciled(view.fingerprint);
+
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication preparation for" << source
+            << "events" << view.events.size()
+            << "revision" << m_loadedRevision;
+
+    SignalEmissionTimings signalTimings;
+    emitDataReady(view.events, signalTimings);
+    logSignalEmissionTimings(source, signalTimings);
+
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication completion for" << source
+            << "dataReady delivery ms" << (static_cast<double>(signalTimings.dataReadyTotalNs) / NanosecondsPerMillisecond)
+            << "main-thread ms" << (static_cast<double>(totalTimer.nsecsElapsed()) / NanosecondsPerMillisecond)
+            << "events" << view.events.size()
+            << "revision" << m_loadedRevision;
+
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: published date range for" << source
+            << m_startDate << "through" << m_endDate
+            << "calendars" << view.calendarCount << "stale calendars" << m_staleCalendarIds.size()
+            << "show stale" << m_showStaleEvents << "events" << view.events.size()
+            << "revision" << m_loadedRevision;
+}
+
+void ThunderbirdCalendarEventsPlugin::applySelectionView(const LoadedView &view)
+{
+    if (!view.snapshotUsable || !view.hasCalendarsArray) {
+        // Do not discard the current selection/revision or cache fingerprint
+        // when the cache is temporarily unavailable. The unchanged fingerprint
+        // must be retried by the next poll rather than suppressing recovery.
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: cannot reconcile calendar selection; snapshot is unavailable:" << view.error;
+        m_cacheFingerprintTracker.markFailed(view.fingerprint, m_cacheRetryClock.elapsed());
+        return;
+    }
+
+    const QSet<QString> &newSelected = view.selectedCalendarIds;
+    const bool newHasExplicitSelection = view.hasExplicitSelection;
+    const QSet<QString> &newStaleIds = view.staleCalendarIds;
+    const bool newShowStale = view.showStaleEvents;
+    const QMultiHash<QDate, CalendarEvents::EventData> &newEvents = view.events;
+    const QSet<QString> &newUids = view.eventUids;
     QMultiHash<QDate, CalendarEvents::EventData> additions;
     QList<CalendarEvents::EventData> existingEvents;
 
@@ -644,11 +948,11 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
     m_showStaleEvents = newShowStale;
     m_hasExplicitSelection = newHasExplicitSelection;
     m_selectionInitialized = true;
-    const QString newRevision = revisionForSnapshot(snapshot);
+    const QString &newRevision = view.revision;
     const bool snapshotChanged = !m_loadedRevision.isEmpty() && newRevision != m_loadedRevision;
     m_loadedRevision = newRevision;
     m_publishedEventUids = newUids;
-    m_cacheFingerprintTracker.markReconciled(fingerprint);
+    m_cacheFingerprintTracker.markReconciled(view.fingerprint);
 
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: applied calendar configuration; selected calendars"
             << m_selectedCalendarIds.size() << "stale calendars" << m_staleCalendarIds.size()
@@ -672,46 +976,42 @@ void ThunderbirdCalendarEventsPlugin::applyCalendarSelectionChanges()
             << "eventModified" << signalTimings.eventModifiedCount;
 }
 
-void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reason, bool republishUnchanged)
+void ThunderbirdCalendarEventsPlugin::applyReconciledView(const LoadedView &view)
 {
-    QString error;
-    // Stat the cache before reading it: anything written while it is being
-    // read then leaves a different fingerprint behind for the poll to find.
-    const QString fingerprint = cacheFingerprint();
-    const QJsonObject snapshot = readSnapshot(&error);
-    if (snapshot.isEmpty() || !snapshot.value(QStringLiteral("calendars")).isArray()) {
-        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: could not recover a missed event revision (" << reason << "): " << error;
-        m_cacheFingerprintTracker.markFailed(fingerprint, m_cacheRetryClock.elapsed());
+    const QString &reason = view.request.reason;
+    const bool republishUnchanged = view.request.republishUnchanged;
+
+    if (!view.snapshotUsable || !view.hasCalendarsArray) {
+        qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: could not recover a missed event revision (" << reason << "): " << view.error;
+        m_cacheFingerprintTracker.markFailed(view.fingerprint, m_cacheRetryClock.elapsed());
         return;
     }
 
-    const QString newRevision = revisionForSnapshot(snapshot);
+    const QString &newRevision = view.revision;
     if (newRevision.isEmpty()) {
         qCWarning(TBCalPlasma) << "Thunderbird Calendar [Plasma]: recovered snapshot has no content revision";
-        m_cacheFingerprintTracker.markFailed(fingerprint, m_cacheRetryClock.elapsed());
+        m_cacheFingerprintTracker.markFailed(view.fingerprint, m_cacheRetryClock.elapsed());
         return;
     }
 
-    const QJsonArray calendars = snapshot.value(QStringLiteral("calendars")).toArray();
-    bool hasExplicitSelection = false;
-    const QSet<QString> selected = selectionFromConfig(calendars, &hasExplicitSelection);
-    const QSet<QString> newStaleIds = staleCalendarIds(calendars);
-    const bool newShowStale = showStaleEventsFromConfig();
+    const QSet<QString> &selected = view.selectedCalendarIds;
+    const bool hasExplicitSelection = view.hasExplicitSelection;
+    const QSet<QString> &newStaleIds = view.staleCalendarIds;
+    const bool newShowStale = view.showStaleEvents;
     const bool viewConfigurationChanged = !m_selectionInitialized
         || calendarViewConfigurationChanged(
             m_selectedCalendarIds, m_hasExplicitSelection, m_staleCalendarIds, m_showStaleEvents,
             selected, hasExplicitSelection, newStaleIds, newShowStale);
     if (newRevision == m_loadedRevision && !viewConfigurationChanged) {
-        m_cacheFingerprintTracker.markReconciled(fingerprint);
+        m_cacheFingerprintTracker.markReconciled(view.fingerprint);
         return;
     }
 
     // A cache read may have failed while applying a calendar-selection or
     // stale-visibility change. The next polling retry can see the same content
     // revision, but must still rebuild the view when configuration differs.
-    const auto currentEvents = eventsForCalendars(calendars, selected, m_startDate, m_endDate,
-                                                   nullptr, newShowStale);
-    const QSet<QString> currentUids = eventUids(currentEvents);
+    const QMultiHash<QDate, CalendarEvents::EventData> &currentEvents = view.events;
+    const QSet<QString> &currentUids = view.eventUids;
     QMultiHash<QDate, CalendarEvents::EventData> additions;
     QList<CalendarEvents::EventData> updates;
     const qsizetype previousPublishedEventCount = m_publishedEventUids.size();
@@ -749,7 +1049,7 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
     m_selectionInitialized = true;
     m_publishedEventUids = currentUids;
     m_loadedRevision = newRevision;
-    m_cacheFingerprintTracker.markReconciled(fingerprint);
+    m_cacheFingerprintTracker.markReconciled(view.fingerprint);
 
     if (!additions.isEmpty()) {
         emitDataReady(additions, signalTimings);
@@ -766,13 +1066,39 @@ void ThunderbirdCalendarEventsPlugin::reconcileFromSnapshot(const QString &reaso
     }
     logSignalEmissionTimings(QStringLiteral("snapshot reconciliation: ") + reason, signalTimings);
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: reconciled missed updates from the recovery snapshot; reason"
-            << reason << "revision" << newRevision << "calendars" << calendars.size()
+            << reason << "revision" << newRevision << "calendars" << view.calendarCount
             << "stale calendars" << m_staleCalendarIds.size() << "show stale" << m_showStaleEvents
             << "previous visible events" << previousPublishedEventCount
             << "visible events" << currentUids.size()
             << "signal counts: eventRemoved" << signalTimings.eventRemovedCount
             << "dataReady events" << signalTimings.dataReadyEvents
             << "eventModified" << signalTimings.eventModifiedCount;
+}
+
+void ThunderbirdCalendarEventsPlugin::deferAnnouncement(const QString &json)
+{
+    if (m_deferredAnnouncements.size() >= MaxDeferredAnnouncements) {
+        // Not worth replaying one by one: catch up from the cache instead.
+        m_deferredAnnouncements.clear();
+        requestLoad(LoadKind::Reconcile, QStringLiteral("many revisions announced during a load"), true);
+        return;
+    }
+    qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: deferring a revision announcement until the running load is applied";
+    m_deferredAnnouncements.append(json);
+}
+
+void ThunderbirdCalendarEventsPlugin::drainDeferredAnnouncements()
+{
+    if (m_deferredAnnouncements.isEmpty()) {
+        return;
+    }
+    // Replay in arrival order. An announcement the load already covered ends
+    // at the revision check; one that no longer follows reconciles. If one of
+    // them starts a load, the rest defer again, keeping their order.
+    const QStringList announcements = std::exchange(m_deferredAnnouncements, QStringList());
+    for (const QString &json : announcements) {
+        onEventsRevision(json);
+    }
 }
 
 // Applies one record's deltas to what Plasma has been shown. staleIds is the set
@@ -913,6 +1239,10 @@ void ThunderbirdCalendarEventsPlugin::applyDeltasToView(const QJsonArray &deltas
 void ThunderbirdCalendarEventsPlugin::onEventsRevision(const QString &json)
 {
     if (!m_startDate.isValid() || !m_endDate.isValid()) {
+        return;
+    }
+    if (m_loadInFlight) {
+        deferAnnouncement(json);
         return;
     }
 

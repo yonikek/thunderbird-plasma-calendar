@@ -235,7 +235,7 @@ The cache is **not encrypted** and contains exported event data, including descr
 ## Troubleshooting
 
 - **No events:** enable **Enable debug logs**, inspect Thunderbird's Error Console, and check that `events.json` exists under `$XDG_CACHE_HOME/plasma-thunderbird-calendar/` (normally `~/.cache/`).
-- **Payload too large:** native messaging is limited to 32 MiB per frame. Reduce the export window, disable description/location export or enable truncation. Both the extension and host enforce the limit.
+- **Payload too large:** native messaging is limited to 32 MiB per frame. Reduce the export window, disable description/location export or enable truncation. Both the extension and host enforce the limit. The cache file `events.json` has a limit of its own, 64 MiB; a snapshot above it is rejected with `SNAPSHOT_TOO_LARGE`, and the same remedies apply.
 - **No calendars in Plasma settings:** start Thunderbird, wait for an initial snapshot, then reopen the Calendar Events settings or select **Refresh list**.
 - **Another profile is active:** close the other Thunderbird instance completely. Only one profile per Unix user can own the native-host lock.
 - **Native host not found:** check that the manifest is installed in a directory searched by Thunderbird and that its executable path exists and is executable.
