@@ -19,6 +19,7 @@ stdenv.mkDerivation {
       !(builtins.elem (baseNameOf (toString path)) [
         "build"
         "build-install"
+        "dist"
         "_install"
         "result"
         "__pycache__"

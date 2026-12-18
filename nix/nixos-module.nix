@@ -1,7 +1,7 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.programs.thunderbird-plasma-calendar;
-  package = pkgs.callPackage ./package.nix { };
+  package = cfg.package;
   nativeMessagingProxy = pkgs.callPackage ./xdg-native-messaging-proxy.nix { };
 
   # XNMP_HOST_LOCATIONS *replaces* the proxy's built-in search path, so list
@@ -20,6 +20,19 @@ in
   options.programs.thunderbird-plasma-calendar = {
     enable = lib.mkEnableOption
       "Thunderbird calendar integration for the Plasma Digital Clock";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.callPackage ./package.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { }";
+      example = lib.literalExpression "inputs.thunderbird-plasma-calendar.packages.\${pkgs.stdenv.hostPlatform.system}.default";
+      description = ''
+        The thunderbird-plasma-calendar package to install. The default is
+        built from this repository with the system's nixpkgs; set it to the
+        flake's own package to use the nixpkgs revision pinned in its
+        flake.lock, or to a modified build.
+      '';
+    };
 
     flatpakProxy = {
       enable = lib.mkEnableOption ''
