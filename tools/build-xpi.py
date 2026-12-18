@@ -7,7 +7,9 @@ ZipInfo explicitly and clamp timestamps to the representable range.
 """
 
 import argparse
+import json
 import os
+import re
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +36,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--version",
+        help="release version to write into manifest.json (the VERSION file is the "
+             "source of truth; the manifest in the source tree is a placeholder)",
+    )
     args = parser.parse_args()
+    if args.version is not None and not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
+        parser.error(f"--version must be MAJOR.MINOR.PATCH, got {args.version!r}")
 
     source = args.source.resolve()
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -64,7 +73,12 @@ def main() -> None:
             info.create_system = 3  # Unix; retain the source file's permissions.
             info.external_attr = (stat.S_IFREG | stat.S_IMODE(file_stat.st_mode)) << 16
             info.flag_bits |= 0x800  # UTF-8 filenames.
-            archive.writestr(info, path.read_bytes())
+            content = path.read_bytes()
+            if args.version is not None and path == source / "manifest.json":
+                manifest = json.loads(content)
+                manifest["version"] = args.version
+                content = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            archive.writestr(info, content)
 
 
 if __name__ == "__main__":
