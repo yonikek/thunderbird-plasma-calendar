@@ -1,6 +1,7 @@
 build/
 build-install/
 _install/
+dist/
 result
 *.xpi
 *.so
