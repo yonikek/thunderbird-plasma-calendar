@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise native-host snapshot diffing and D-Bus event-delta delivery.
+"""Exercise native-host snapshot diffing, journalling and D-Bus revision announcements.
 
 Usage: python3 tests/native-host-event-deltas.py /path/to/thunderbird-calendar-native-host
 The test creates its own private D-Bus session with dbus-run-session.
@@ -39,7 +39,7 @@ def decode_dbus_string(argument: str) -> str:
         raise RuntimeError(f"D-Bus string was not surrounded by quotes: {argument!r}")
 
     # First try the literal contents. This handles dbus-monitor output such as:
-    # string "{"batchCount":1,"deltas":[]}"
+    # string "{"previousRevision":"a","revision":"b","staleCalendarIds":[]}"
     literal_contents = encoded[1:-1]
     try:
         json.loads(literal_contents)
@@ -48,7 +48,7 @@ def decode_dbus_string(argument: str) -> str:
         pass
 
     # Then try a fully escaped D-Bus string, e.g.:
-    # string "{\"batchCount\":1,\"deltas\":[]}"
+    # string "{\"previousRevision\":\"a\",\"revision\":\"b\",\"staleCalendarIds\":[]}"
     try:
         decoded = json.loads(encoded)
         if isinstance(decoded, str):
@@ -61,7 +61,7 @@ def decode_dbus_string(argument: str) -> str:
 
 
 def test_dbus_string_decoder() -> None:
-    payload = '{"batchCount":1,"deltas":[{"title":"Moved"}]}'
+    payload = '{"previousRevision":"a","revision":"b","staleCalendarIds":["moved"]}'
     raw_rendering = f'string "{payload}"'
     escaped_rendering = "string " + json.dumps(payload)
     assert json.loads(decode_dbus_string(raw_rendering)) == json.loads(payload)
@@ -87,6 +87,61 @@ def send_request(host, request: dict) -> dict:
     return json.loads(read_exact(host.stdout, length))
 
 
+CACHE_FILE: Path | None = None
+
+
+def journal_records(cache_file: Path) -> list[dict]:
+    journal = cache_file.with_name("events.journal")
+    if not journal.exists():
+        return []
+    records = []
+    for line in journal.read_text(encoding="utf-8").splitlines()[1:]:
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            break
+    return records
+
+
+def journal_deltas_between(previous_revision: str, revision: str) -> list[dict]:
+    """The deltas of the journal records that lead from one revision to another.
+
+    The host announces a revision without any event content; what changed is in
+    the journal. After a snapshot rewrite the journal holds no way forward and
+    the provider reloads from the snapshot, which is reported as no deltas.
+    """
+    assert CACHE_FILE is not None
+    records = journal_records(CACHE_FILE)
+    for index, record in enumerate(records):
+        if record.get("previousRevision") != previous_revision:
+            continue
+        collected: list[dict] = []
+        current = previous_revision
+        for follow in records[index:]:
+            if follow.get("previousRevision") != current:
+                break
+            collected.extend(follow["deltas"])
+            current = follow["revision"]
+            if current == revision:
+                return collected
+        break
+    return []
+
+
+def effective_events(cache_file: Path) -> dict[str, dict]:
+    """The events of the cache: the snapshot with its journal applied."""
+    snapshot = json.loads(cache_file.read_text(encoding="utf-8"))
+    events = {event["uid"]: event for calendar in snapshot["calendars"] for event in calendar["events"]}
+    for record in journal_records(cache_file):
+        for delta in record["deltas"]:
+            uid = delta["event"]["uid"]
+            if delta["operation"] == "remove":
+                events.pop(uid, None)
+            else:
+                events[uid] = delta["event"]
+    return events
+
+
 def wait_signal(lines: "queue.Queue[str]", member: str, timeout: float = 8.0) -> str | None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -96,16 +151,20 @@ def wait_signal(lines: "queue.Queue[str]", member: str, timeout: float = 8.0) ->
             return None
         if f"member={member}" not in line:
             continue
-        if member != "EventsDelta":
+        if member != "EventsRevision":
             return ""
         # dbus-monitor emits each signal argument on the line after its header.
         try:
             argument = lines.get(timeout=max(0.0, deadline - time.monotonic())).strip()
         except queue.Empty:
-            raise RuntimeError("timed out while reading the EventsDelta signal argument")
+            raise RuntimeError("timed out while reading the EventsRevision signal argument")
         if not argument.startswith("string "):
-            raise RuntimeError(f"EventsDelta argument was not a D-Bus string: {argument!r}")
-        return decode_dbus_string(argument)
+            raise RuntimeError(f"EventsRevision argument was not a D-Bus string: {argument!r}")
+        envelope = json.loads(decode_dbus_string(argument))
+        # No event content crosses the session bus.
+        assert set(envelope) == {"previousRevision", "revision", "staleCalendarIds"}, envelope
+        envelope["deltas"] = journal_deltas_between(envelope["previousRevision"], envelope["revision"])
+        return json.dumps(envelope)
     return None
 
 
@@ -274,6 +333,7 @@ def inside_test(host_path: Path) -> int:
                     f"dbus-monitor stderr: {queued_diagnostics(monitor_stderr_lines) or '<empty>'}"
                 )
             cache_file = Path(cache_home) / "plasma-thunderbird-calendar" / "events.json"
+            globals()["CACHE_FILE"] = cache_file
             initial_stored = json.loads(cache_file.read_text(encoding="utf-8"))
             initial_revision = initial_stored["contentRevision"]
             assert response.get("revision") == initial_revision, response
@@ -327,9 +387,9 @@ def inside_test(host_path: Path) -> int:
             assert response.get("ok") is True, response
             assert response.get("requestId") == "delta", response
 
-            payload = wait_signal(monitor_lines, "EventsDelta")
+            payload = wait_signal(monitor_lines, "EventsRevision")
             if payload is None:
-                raise AssertionError("changed snapshot did not emit EventsDelta")
+                raise AssertionError("changed snapshot did not emit EventsRevision")
             envelope = json.loads(payload)
             deltas = envelope.get("deltas", [])
             operations = {(delta.get("operation"), delta.get("event", {}).get("uid")): delta
@@ -342,12 +402,21 @@ def inside_test(host_path: Path) -> int:
             assert operations[("modify", "test-calendar:event-1:")]["previous"]["title"] == "Original title"
             assert operations[("modify", "test-calendar:event-1:")]["event"]["title"] == "Modified title"
 
+            # Only events differ, so the difference is journalled like a direct
+            # change and the snapshot file is not rewritten.
             stored = json.loads(cache_file.read_text(encoding="utf-8"))
-            stored_events = stored["calendars"][0]["events"]
-            assert {event["uid"] for event in stored_events} == {
+            assert stored["contentRevision"] == initial_revision, "an events-only update must not rewrite the snapshot"
+            second_journal = cache_file.with_name("events.journal").read_text(encoding="utf-8").splitlines()
+            assert len(second_journal) == 2, second_journal
+            second_record = json.loads(second_journal[1])
+            assert second_record["previousRevision"] == initial_revision, second_record
+            assert {delta["event"]["uid"] for delta in second_record["deltas"]} == {
+                "test-calendar:event-1:", "test-calendar:event-2:", "test-calendar:event-3:"
+            }, second_record
+            assert set(effective_events(cache_file)) == {
                 "test-calendar:event-1:", "test-calendar:event-2:"
             }
-            second_revision = stored["contentRevision"]
+            second_revision = second_record["revision"]
             assert envelope["previousRevision"] == initial_revision
             assert envelope["revision"] == second_revision
             assert envelope["staleCalendarIds"] == [], envelope
@@ -365,9 +434,9 @@ def inside_test(host_path: Path) -> int:
                 "snapshot": metadata_only,
             })
             assert response.get("ok") is True, response
-            metadata_payload = wait_signal(monitor_lines, "EventsDelta")
+            metadata_payload = wait_signal(monitor_lines, "EventsRevision")
             if metadata_payload is None:
-                raise AssertionError("metadata-only update did not emit an empty EventsDelta")
+                raise AssertionError("metadata-only update did not emit an empty EventsRevision")
             metadata_envelope = json.loads(metadata_payload)
             assert metadata_envelope["deltas"] == [], metadata_envelope
             assert metadata_envelope["previousRevision"] == second_revision
@@ -393,9 +462,9 @@ def inside_test(host_path: Path) -> int:
                 "snapshot": stale_snapshot,
             })
             assert response.get("ok") is True, response
-            stale_payload = wait_signal(monitor_lines, "EventsDelta")
+            stale_payload = wait_signal(monitor_lines, "EventsRevision")
             if stale_payload is None:
-                raise AssertionError("a calendar becoming stale did not emit an EventsDelta batch")
+                raise AssertionError("a calendar becoming stale did not emit an EventsRevision batch")
             stale_envelope = json.loads(stale_payload)
             assert stale_envelope["deltas"] == [], stale_envelope
             assert stale_envelope["staleCalendarIds"] == ["test-calendar"], stale_envelope
@@ -415,9 +484,9 @@ def inside_test(host_path: Path) -> int:
                               "event": make_event("test-calendar:event-9:", "Added while stale")}],
             })
             assert response.get("ok") is True, response
-            direct_payload = wait_signal(monitor_lines, "EventsDelta")
+            direct_payload = wait_signal(monitor_lines, "EventsRevision")
             if direct_payload is None:
-                raise AssertionError("a direct change while stale did not emit an EventsDelta batch")
+                raise AssertionError("a direct change while stale did not emit an EventsRevision batch")
             direct_stale_envelope = json.loads(direct_payload)
             assert direct_stale_envelope["staleCalendarIds"] == ["test-calendar"], direct_stale_envelope
             assert [d["operation"] for d in direct_stale_envelope["deltas"]] == ["add"], direct_stale_envelope
@@ -435,16 +504,19 @@ def inside_test(host_path: Path) -> int:
                 "snapshot": healthy_snapshot,
             })
             assert response.get("ok") is True, response
-            healthy_payload = wait_signal(monitor_lines, "EventsDelta")
+            healthy_payload = wait_signal(monitor_lines, "EventsRevision")
             if healthy_payload is None:
-                raise AssertionError("a calendar recovering did not emit an EventsDelta batch")
+                raise AssertionError("a calendar recovering did not emit an EventsRevision batch")
             healthy_envelope = json.loads(healthy_payload)
             assert healthy_envelope["staleCalendarIds"] == [], healthy_envelope
             assert healthy_envelope["previousRevision"] == previous_stale_revision, healthy_envelope
-            assert [(d["operation"], d["event"]["uid"]) for d in healthy_envelope["deltas"]] == [
-                ("remove", "test-calendar:event-9:")
-            ], healthy_envelope
+            # A change of calendar state rewrites the snapshot, so no journal record
+            # leads to the new revision and the provider reloads from the snapshot.
+            assert healthy_envelope["deltas"] == [], healthy_envelope
             stored = json.loads(cache_file.read_text(encoding="utf-8"))
+            assert {event["uid"] for event in stored["calendars"][0]["events"]} == {
+                "test-calendar:event-1:", "test-calendar:event-2:"
+            }, "the event added while the calendar was stale is gone from the rewritten snapshot"
             assert "stale" not in stored["calendars"][0] or stored["calendars"][0]["stale"] is False, stored
             metadata_revision = healthy_envelope["revision"]
 
@@ -459,24 +531,19 @@ def inside_test(host_path: Path) -> int:
                 for index in range(65)
             )
             bulk = make_snapshot(many_events)
-            bulk["calendars"][0]["name"] = "Renamed test calendar"
+            bulk["calendars"][0]["name"] = "Renamed again for the bulk update"
             response = send_request(host, {
                 "type": "snapshot", "requestId": "bulk", "debugLogs": False,
                 "snapshot": bulk,
             })
             assert response.get("ok") is True, response
-            batch_payloads = [wait_signal(monitor_lines, "EventsDelta"), wait_signal(monitor_lines, "EventsDelta")]
-            if any(payload is None for payload in batch_payloads):
-                raise AssertionError("65 additions were not emitted as two EventsDelta batches")
-            batches = [json.loads(payload) for payload in batch_payloads]
-            batches.sort(key=lambda item: item["batchIndex"])
-            assert [item["batchIndex"] for item in batches] == [0, 1], batches
-            assert all(item["batchCount"] == 2 for item in batches), batches
-            assert [len(item["deltas"]) for item in batches] == [64, 1], batches
-            assert all(item["previousRevision"] == metadata_revision for item in batches), batches
-            assert len({item["revision"] for item in batches}) == 1, batches
-            assert all(item["staleCalendarIds"] == [] for item in batches), batches
-            assert all(delta["operation"] == "add" for item in batches for delta in item["deltas"])
+            bulk_payload = wait_signal(monitor_lines, "EventsRevision")
+            if bulk_payload is None:
+                raise AssertionError("the bulk snapshot did not announce a revision")
+            batches = [json.loads(bulk_payload)]   # one announcement, however many events changed
+            assert batches[0]["previousRevision"] == metadata_revision, batches
+            assert batches[0]["staleCalendarIds"] == [], batches
+            assert batches[0]["deltas"] == [], "a renamed calendar rewrites the snapshot"
             stored = json.loads(cache_file.read_text(encoding="utf-8"))
             stored_events = stored["calendars"][0]["events"]
             assert len(stored_events) == 67, len(stored_events)
@@ -529,12 +596,12 @@ def inside_test(host_path: Path) -> int:
             assert direct_timings["journalWriteBytes"] > 0, direct_timings
             assert direct_timings["journalCompacted"] is False, direct_timings
             # Incremental revision calculation hashes only the previous
-            # revision and this small delta batch, not the whole snapshot.
+            # revision and this small journal record, not the whole snapshot.
             assert direct_timings["contentHashMs"] < 100.0, direct_timings
 
-            direct_payload = wait_signal(monitor_lines, "EventsDelta")
+            direct_payload = wait_signal(monitor_lines, "EventsRevision")
             if direct_payload is None:
-                raise AssertionError("direct observer changes did not emit EventsDelta")
+                raise AssertionError("direct observer changes did not emit EventsRevision")
             direct_envelope = json.loads(direct_payload)
             direct_operations = {
                 (delta.get("operation"), delta.get("event", {}).get("uid")): delta
@@ -606,7 +673,7 @@ def inside_test(host_path: Path) -> int:
                 "changes": [recovery_change],
             })
             assert response.get("ok") is True, response
-            replay_payload = wait_signal(monitor_lines, "EventsDelta")
+            replay_payload = wait_signal(monitor_lines, "EventsRevision")
             if replay_payload is None:
                 raise AssertionError("host did not emit a delta after replaying its journal")
             replay_envelope = json.loads(replay_payload)
@@ -658,7 +725,7 @@ def inside_test(host_path: Path) -> int:
                 make_event("test-calendar:direct-z:", "Direct Z addition"),
             ])
             recovered_snapshot = make_snapshot(recovered_events)
-            recovered_snapshot["calendars"][0]["name"] = "Renamed test calendar"
+            recovered_snapshot["calendars"][0]["name"] = "Renamed again for the bulk update"
             response = send_request(host, {
                 "type": "snapshot", "requestId": "verify-replay", "debugLogs": True,
                 "snapshot": recovered_snapshot,
@@ -904,6 +971,85 @@ def inside_test(host_path: Path) -> int:
                 assert perf_record["revision"] == delta_revision(
                     large_anchor, perf_record["deltas"]
                 ), perf_record
+
+                # A full snapshot that differs by one event takes the same
+                # incremental path: one journalled delta and an untouched
+                # snapshot file. It still compares every event, so its timings
+                # are printed for the record rather than asserted against a
+                # threshold that would depend on the machine.
+                snapshot_stat_before = perf_snapshot_file.stat()
+                changed_events = list(perf_events)
+                changed_events[25000] = perf_update
+                changed_event = make_event(
+                    "test-calendar:perf-25001:", "Changed by a full snapshot"
+                )
+                changed_event["description"] = "Changed description"
+                changed_events[25001] = changed_event
+                changed_snapshot = make_snapshot(changed_events)
+                full_response = send_request(perf_host, {
+                    "type": "snapshot", "requestId": "large-full-snapshot-one-change",
+                    "debugLogs": True, "snapshot": changed_snapshot,
+                })
+                assert full_response.get("ok") is True, full_response
+                full_snapshot_timings = full_response.get("hostTimingsMs", {})
+                assert full_snapshot_timings.get("unchanged") is False, full_snapshot_timings
+                assert full_snapshot_timings.get("eventDeltaCount") == 1, full_snapshot_timings
+                for timing_name in ("contentHashMs", "eventIndexMs", "eventDiffMs"):
+                    timing_value = full_snapshot_timings.get(timing_name)
+                    assert isinstance(timing_value, (int, float)) and timing_value > 0, (
+                        f"full-snapshot {timing_name} must report its measured phase: {full_snapshot_timings}"
+                    )
+                assert full_snapshot_timings.get("cacheWriteBytes", 1e9) < 64 * 1024, (
+                    "an events-only full snapshot must journal its difference, not rewrite the snapshot: "
+                    f"{full_snapshot_timings}"
+                )
+                snapshot_stat_after = perf_snapshot_file.stat()
+                assert (snapshot_stat_after.st_size, snapshot_stat_after.st_mtime_ns) == (
+                    snapshot_stat_before.st_size, snapshot_stat_before.st_mtime_ns
+                ), "the snapshot file was rewritten"
+                perf_lines = perf_journal.read_text(encoding="utf-8").splitlines()
+                assert len(perf_lines) == 3, perf_lines
+                full_record = json.loads(perf_lines[2])
+                assert full_record["previousRevision"] == perf_record["revision"], full_record
+                assert full_record["revision"] == delta_revision(
+                    perf_record["revision"], full_record["deltas"]
+                ), full_record
+                assert [(d["operation"], d["event"]["uid"]) for d in full_record["deltas"]] == [
+                    ("modify", "test-calendar:perf-25001:")
+                ], full_record
+                effective = effective_events(perf_snapshot_file)
+                assert len(effective) == 50000, len(effective)
+                assert effective["test-calendar:perf-25001:"]["title"] == "Changed by a full snapshot"
+                assert effective["test-calendar:perf-25000:"]["title"] == "Updated performance fixture event"
+
+                # A restarted host replays the journal to the same state, so the
+                # same full snapshot is recognised as unchanged.
+                perf_host.stdin.close()
+                perf_host.wait(timeout=10)
+                restarted_host = subprocess.Popen(
+                    [str(host_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env=perf_env,
+                )
+                restarted_stderr = queue.Queue()
+                restarted_reader = threading.Thread(
+                    target=read_binary_lines, args=(restarted_host.stderr, restarted_stderr), daemon=True
+                )
+                restarted_reader.start()
+                try:
+                    restarted_response = send_request(restarted_host, {
+                        "type": "snapshot", "requestId": "large-replay-verification",
+                        "debugLogs": True, "snapshot": changed_snapshot,
+                    })
+                    assert restarted_response.get("ok") is True, restarted_response
+                    assert restarted_response.get("hostTimingsMs", {}).get("unchanged") is True, restarted_response
+                finally:
+                    restarted_host.stdin.close()
+                    restarted_host.wait(timeout=10)
+                    if restarted_host.returncode != 0:
+                        raise AssertionError(
+                            f"restarted performance host exited with {restarted_host.returncode}: "
+                            f"{queued_diagnostics(restarted_stderr)}"
+                        )
             finally:
                 if perf_host.stdin and not perf_host.stdin.closed:
                     perf_host.stdin.close()
@@ -913,14 +1059,14 @@ def inside_test(host_path: Path) -> int:
                         f"large-cache performance host exited with {perf_host.returncode}: "
                         f"{queued_diagnostics(perf_stderr)}"
                     )
-            print("Native-host event-delta integration test passed:")
+            print("Native-host journalling and revision-announcement integration test passed:")
             print("- Initial snapshot emitted EventsChanged")
             print("- A competing native-host process was rejected by the single-profile lock")
-            print("- One modify, three additions and one removal emitted through EventsDelta")
+            print("- One modify, three additions and one removal from a full snapshot were journalled and announced through EventsRevision")
             print("- Multiple direct additions replayed in deterministic event order")
-            print("- Metadata-only change emitted an empty revision-advancing batch")
-            print("- 65 additions were split into ordered 64 + 1 batches")
-            print("- Updated full snapshot was persisted for recovery")
+            print("- Metadata-only change announced a revision and rewrote the snapshot")
+            print("- A calendar change with 65 additions rewrote the snapshot and announced a single revision")
+            print("- A full snapshot that differed only in events was journalled without rewriting the snapshot")
             print("- Direct add/modify/remove observer changes were journaled without rewriting the full snapshot")
             print("- Journal recovery reconstructed direct changes after restarting the native host")
             print("- Incomplete journal tail was discarded before the post-recovery update was appended as a second valid record")
@@ -931,6 +1077,12 @@ def inside_test(host_path: Path) -> int:
             print("- Corrupted post-compaction revision checkpoints requested a full snapshot")
             print("- Direct updates on a 50,000-event / ~21 MiB snapshot used bounded delta-only hash time")
             print("- Independent Python reference hashing matched revisions written by the native host")
+            print("- A full 50,000-event snapshot differing by one event journalled exactly one delta, left the snapshot file untouched and replayed to the same state after a restart")
+            print("- Full-snapshot timing separates cached-event indexing from event comparison and includes both snapshot content hashes")
+            print("  Full-snapshot diff timings (ms): " + ", ".join(
+                f"{name}={full_snapshot_timings.get(name, float('nan')):.1f}"
+                for name in ("jsonParseMs", "validationMs", "contentHashMs", "eventIndexMs", "eventDiffMs", "journalAppendMs", "hostProcessingMs")
+            ))
             print("- Direct-update timings cover journal serialisation, append, fsync and compaction")
             print("- Date-moving modification preserved old and new start dates in the delta")
             print("- Both raw-quoted and escaped dbus-monitor string formats decoded correctly")

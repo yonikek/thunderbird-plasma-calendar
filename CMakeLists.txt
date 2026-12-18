@@ -41,6 +41,10 @@ if(BUILD_TESTING)
         COMMAND thunderbird-calendar-floating-time-test)
     set_tests_properties(thunderbird-calendar-floating-time-tokyo PROPERTIES
         ENVIRONMENT "TZ=Asia/Tokyo")
+    add_test(NAME thunderbird-calendar-floating-time-lord-howe
+        COMMAND thunderbird-calendar-floating-time-test)
+    set_tests_properties(thunderbird-calendar-floating-time-lord-howe PROPERTIES
+        ENVIRONMENT "TZ=Australia/Lord_Howe")
 
     add_executable(thunderbird-calendar-cache-retry-test tests/cache-retry.cpp)
     target_link_libraries(thunderbird-calendar-cache-retry-test PRIVATE Qt6::Core)
@@ -56,6 +60,11 @@ if(BUILD_TESTING)
     target_link_libraries(thunderbird-calendar-revision-chain-test PRIVATE Qt6::Core)
     add_test(NAME thunderbird-calendar-revision-chain
         COMMAND thunderbird-calendar-revision-chain-test)
+
+    add_executable(thunderbird-calendar-journal-replay-test tests/journal-replay.cpp)
+    target_link_libraries(thunderbird-calendar-journal-replay-test PRIVATE Qt6::Core)
+    add_test(NAME thunderbird-calendar-journal-replay
+        COMMAND thunderbird-calendar-journal-replay-test)
 
     # Runs the real Plasma provider against temporary cache files. It needs no
     # D-Bus session; envelopes are delivered by invoking the provider's slot.
