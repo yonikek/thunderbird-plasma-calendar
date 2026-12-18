@@ -107,6 +107,21 @@ if(BUILD_TESTING)
     add_test(NAME thunderbird-calendar-plugin-stale-transitions
         COMMAND thunderbird-calendar-plugin-stale-test)
 
+    add_executable(thunderbird-calendar-config-model-test
+        tests/calendar-config-model.cpp
+        src/calendarconfigmodel.cpp
+        src/calendarconfigmodel.h
+    )
+    target_include_directories(thunderbird-calendar-config-model-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(thunderbird-calendar-config-model-test PRIVATE
+        Qt6::Core
+        Qt6::DBus
+        Qt6::Qml
+        KF6::ConfigCore
+    )
+    add_test(NAME thunderbird-calendar-config-model
+        COMMAND thunderbird-calendar-config-model-test)
+
     set_tests_properties(
         thunderbird-calendar-floating-time-london
         thunderbird-calendar-floating-time-new-york
@@ -117,6 +132,7 @@ if(BUILD_TESTING)
         thunderbird-calendar-revision-chain
         thunderbird-calendar-journal-replay
         thunderbird-calendar-plugin-stale-transitions
+        thunderbird-calendar-config-model
         PROPERTIES LABELS qt)
 
     # Extension tests (Node.js, no Thunderbird needed). Every tests/*.cjs file
@@ -134,6 +150,13 @@ if(BUILD_TESTING)
     else()
         message(WARNING "Node.js not found: the extension tests are not registered with CTest")
     endif()
+
+    # Names shared by the QML page, the model, the provider, the host and the
+    # extension, which no compiler checks.
+    add_test(NAME thunderbird-calendar-contract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/contract.py
+                ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(thunderbird-calendar-contract PROPERTIES TIMEOUT 60 LABELS extension)
 
     # The XPI is built by the default target; this checks that it carries the
     # version from the VERSION file and the current extension sources.

@@ -123,7 +123,9 @@ void CalendarConfigModel::reload()
     const QStringList selected = group.readEntry(QStringLiteral("calendars"), QStringList());
 
     QFile file(ThunderbirdCalendar::snapshotCachePath());
-    if (file.open(QIODevice::ReadOnly)) {
+    // The settings page runs in the shell's UI thread: apply the same size
+    // limit as the provider and the host, instead of reading whatever is there.
+    if (file.open(QIODevice::ReadOnly) && file.size() <= ThunderbirdCalendar::MaxSnapshotBytes) {
         const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
         if (document.isObject()) {
             const QJsonArray calendars = document.object().value(QStringLiteral("calendars")).toArray();
