@@ -18,6 +18,8 @@
 #include <QCoreApplication>
 #include <QDate>
 #include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -29,7 +31,9 @@
 #include <QString>
 #include <QStringList>
 #include <QTemporaryDir>
+#include <QThread>
 
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <initializer_list>
@@ -40,9 +44,10 @@
 namespace
 {
 QString cacheDirectory;
-int warningsAboutRecovery = 0;
-int warningsAboutMalformedAnnouncement = 0;
-int warningsAboutInvalidSnapshot = 0;
+// The message handler can be called from the provider's worker thread.
+std::atomic<int> warningsAboutRecovery{0};
+std::atomic<int> warningsAboutMalformedAnnouncement{0};
+std::atomic<int> warningsAboutInvalidSnapshot{0};
 
 void require(bool condition, const QString &message)
 {
@@ -248,6 +253,29 @@ QString appendJournalRecord(const QString &previousRevision, const QJsonArray &d
     return revision;
 }
 
+// Lets the event loop deliver what the worker thread produced, until the
+// provider has no work left.
+void waitUntilIdle(const ThunderbirdCalendarEventsPlugin &plugin)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (plugin.hasPendingWork()) {
+        require(timer.elapsed() < 10000, QStringLiteral("the provider did not finish its work within 10 seconds"));
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(2);
+    }
+}
+
+void processEventsFor(int milliseconds)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < milliseconds) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(2);
+    }
+}
+
 // Records what the provider tells Plasma, by event title.
 struct Recorder {
     QMap<QString, QString> titleByUid;
@@ -270,9 +298,16 @@ struct Fixture {
     QString base;     // the snapshot's revision, which the journal continues
     QString chain;    // the revision the provider has been told about last
 
-    explicit Fixture(bool showStaleEvents)
+    // Most tests run the provider's loads inline, so that a request has its
+    // effect when it returns. The tests of the background path pass false.
+    // cacheDirectoryExists creates the cache directory before the provider
+    // starts, which is when it sets up its file watches.
+    explicit Fixture(bool showStaleEvents, bool synchronous = true, bool cacheDirectoryExists = false)
     {
         QDir(cacheDirectory).removeRecursively();
+        if (cacheDirectoryExists) {
+            QDir().mkpath(cacheDirectory);
+        }
         warningsAboutRecovery = 0;
         warningsAboutMalformedAnnouncement = 0;
         warningsAboutInvalidSnapshot = 0;
@@ -280,6 +315,7 @@ struct Fixture {
         group.writeEntry(QStringLiteral("showStaleEvents"), showStaleEvents);
         group.sync();
         plugin = std::make_unique<ThunderbirdCalendarEventsPlugin>();
+        plugin->setSynchronousLoading(synchronous);
         Recorder *rec = &recorder;
         QObject::connect(plugin.get(), &CalendarEvents::CalendarEventsPlugin::dataReady, plugin.get(),
                          [rec](const QMultiHash<QDate, CalendarEvents::EventData> &data) {
@@ -741,6 +777,127 @@ void untrustworthyAndSupersededCacheFiles()
 }
 }
 
+// 15. Loads run on a worker thread: a request publishes nothing by itself, and
+//     the event loop delivers the result.
+void loadingRunsInTheBackground()
+{
+    Fixture f(false, false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+    require(f.recorder.silent(), QStringLiteral("a load must not publish before the event loop delivers its result"));
+    require(f.plugin->hasPendingWork(), QStringLiteral("the load must be pending"));
+    waitUntilIdle(*f.plugin);
+    requireTitles(f.recorder.added, {"A1"}, "the result of a background load");
+    require(f.recorder.removed.isEmpty(), QStringLiteral("a first load removes nothing"));
+}
+
+// 16. A revision announcement that arrives during a load describes a change to
+//     the view the load is about to replace. It waits, and is then processed
+//     against the loaded view: whether the load read the journal record or not,
+//     every event ends up published once.
+void announcementDuringLoadWaits()
+{
+    Fixture f(false, false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+    waitUntilIdle(*f.plugin);
+    requireTitles(f.recorder.added, {"A1"}, "initial load");
+    f.recorder.clear();
+
+    // Plasma asks again for the same range, which starts a load that the event
+    // loop has not delivered yet; then the host journals a change.
+    f.plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+    require(f.plugin->hasPendingWork(), QStringLiteral("the second request must start a load"));
+    f.change({addDelta(QStringLiteral("a"), eventJson("a:2:", "A2"))}, QJsonArray());
+    require(f.recorder.silent(), QStringLiteral("the announcement must wait for the running load"));
+
+    waitUntilIdle(*f.plugin);
+    requireTitles(f.recorder.added, {"A1", "A2"}, "the range is republished and the journalled event arrives once");
+    require(f.recorder.removed.isEmpty(), QStringLiteral("nothing may be removed"));
+    require(warningsAboutRecovery == 0, QStringLiteral("no recovery expected"));
+}
+
+// 17. The result of a load for a range that Plasma has since replaced is dropped.
+void rangeChangeDuringLoadDropsTheStaleResult()
+{
+    Fixture f(false, false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+    f.plugin->loadEventsForDateRange(QDate(2027, 1, 1), QDate(2027, 1, 31));
+    waitUntilIdle(*f.plugin);
+    require(f.recorder.added.isEmpty(),
+            QStringLiteral("events of the replaced range must not be published, saw %1").arg(joined(f.recorder.added)));
+}
+
+// 18. A change that nobody announced is found by the file watches. The cache
+//     directory exists when the provider starts, so it is watched from the
+//     beginning; the safety-net timer only runs every 30 seconds then, so the
+//     change is found by the watch or not within the time allowed.
+void unannouncedChangeIsFoundByTheFileWatch()
+{
+    Fixture f(false, false, true);
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+    waitUntilIdle(*f.plugin);
+    requireTitles(f.recorder.added, {"A1"}, "initial load");
+    processEventsFor(200); // let the watches for the new files be set up
+    f.recorder.clear();
+
+    writeSnapshot(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "B1")}}}));
+    QElapsedTimer timer;
+    timer.start();
+    while (!f.recorder.added.contains(QStringLiteral("B1"))) {
+        require(timer.elapsed() < 15000,
+                QStringLiteral("a change to the cache was not noticed by the file watch within 15 seconds"));
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(5);
+    }
+    waitUntilIdle(*f.plugin);
+    requireTitles(f.recorder.added, {"B1"}, "only the new event is added");
+    require(f.recorder.removed.isEmpty(), QStringLiteral("nothing may be removed"));
+}
+
+// 19. Where the cache directory does not exist yet it cannot be watched, and
+//     the timer polls at the fast interval until it does.
+void unannouncedChangeIsFoundByThePollTimer()
+{
+    Fixture f(false, false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+    waitUntilIdle(*f.plugin);
+    requireTitles(f.recorder.added, {"A1"}, "initial load");
+    f.recorder.clear();
+
+    writeSnapshot(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "B1")}}}));
+    QElapsedTimer timer;
+    timer.start();
+    while (!f.recorder.added.contains(QStringLiteral("B1"))) {
+        require(timer.elapsed() < 15000,
+                QStringLiteral("a change to the cache was not noticed within 15 seconds"));
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(5);
+    }
+    waitUntilIdle(*f.plugin);
+    requireTitles(f.recorder.added, {"B1"}, "only the new event is added");
+}
+
+// 20. A snapshot above the size limit is refused before it is read.
+void oversizedSnapshotIsRefused()
+{
+    Fixture f(false);
+    QDir().mkpath(cacheDirectory);
+    const QString path = cacheDirectory + QStringLiteral("/events.json");
+    {
+        QFile file(path);
+        require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), QStringLiteral("could not write the oversized snapshot"));
+        file.write("{\"padding\":\"");
+        const QByteArray chunk(1024 * 1024, 'x');
+        for (qint64 written = 0; written <= ThunderbirdCalendar::MaxSnapshotBytes; written += chunk.size()) {
+            file.write(chunk);
+        }
+        file.write("\"}");
+    }
+    f.plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+    require(f.recorder.silent(), QStringLiteral("an oversized snapshot must not be used"));
+    require(warningsAboutInvalidSnapshot >= 1, QStringLiteral("the refused snapshot must be logged"));
+    QFile::remove(path);
+}
+
 int main(int argc, char **argv)
 {
     // The provider locates its cache and configuration through the XDG
@@ -771,10 +928,18 @@ int main(int argc, char **argv)
     invalidStaleListIsIgnored();
     missingStaleListRecoversThroughCachePoll();
     untrustworthyAndSupersededCacheFiles();
+    loadingRunsInTheBackground();
+    announcementDuringLoadWaits();
+    rangeChangeDuringLoadDropsTheStaleResult();
+    unannouncedChangeIsFoundByTheFileWatch();
+    unannouncedChangeIsFoundByThePollTimer();
+    oversizedSnapshotIsRefused();
 
     std::cout << "Plugin tests passed: stale and healthy transitions, journalled changes read without the snapshot, "
                  "announcements covering several records, lost announcements recovered by the poll, compaction before "
                  "notification processing, exact single-event modification notifications, unfollowable announcements, "
-                 "invalid stale lists, recovery through the cache poll and untrustworthy or superseded cache files.\n";
+                 "invalid stale lists, recovery through the cache poll, untrustworthy or superseded cache files, loading "
+                 "on a worker thread, announcements and range changes during a load, detection of unannounced changes by "
+                 "file watches and by the poll timer, and the snapshot size limit.\n";
     return 0;
 }
