@@ -31,6 +31,12 @@ inline constexpr auto BusInterface = "org.kde.ThunderbirdCalendar";
 inline constexpr int MaxCalendars = 512;
 inline constexpr int MaxEventsPerCalendar = 100000;
 inline constexpr qint64 MaxJournalBytes = 16 * 1024 * 1024;
+// Upper bound for events.json. The host accepts messages of up to 32 MiB, so a
+// snapshot written from one message stays far below this; the margin leaves
+// room for the metadata the host adds and for events that journal compaction
+// folds in between full snapshots. Neither program reads or writes a larger
+// file, which keeps a corrupt or hostile cache from exhausting memory.
+inline constexpr qint64 MaxSnapshotBytes = 64 * 1024 * 1024;
 
 inline QString cacheDirectory()
 {

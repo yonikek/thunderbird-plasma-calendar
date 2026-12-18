@@ -42,6 +42,13 @@ public:
         m_failedAttempts = std::min(m_failedAttempts + 1, 6);
     }
 
+    // True while a failed read waits for its next retry. The provider polls
+    // faster during that time.
+    bool hasFailure() const
+    {
+        return !m_failedFingerprint.isEmpty();
+    }
+
     void markReconciled(const QString &fingerprint)
     {
         m_lastReconciledFingerprint = fingerprint;
