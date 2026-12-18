@@ -6,6 +6,7 @@
  * checksummed journal and fsync'd before D-Bus delivery. The complete recovery
  * snapshot is atomically compacted periodically, keeping routine updates small.
  */
+#include "cachecommon.h"
 #include "calendarvisibility.h"
 #include "revisionutils.h"
 
@@ -45,17 +46,17 @@
 namespace
 {
 constexpr quint32 MaxMessageBytes = 32U * 1024U * 1024U;
-constexpr int MaxCalendars = 512;
-constexpr int MaxEventsPerCalendar = 100000;
-constexpr int MaxDeltasPerSignal = 64;
-constexpr auto BusPath = "/org/kde/ThunderbirdCalendar";
-constexpr auto BusInterface = "org.kde.ThunderbirdCalendar";
-
-QString cacheDirectory()
-{
-    return QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation)
-        + QStringLiteral("/plasma-thunderbird-calendar");
-}
+// Shared with the Plasma provider; see cachecommon.h.
+using ThunderbirdCalendar::BusInterface;
+using ThunderbirdCalendar::BusPath;
+using ThunderbirdCalendar::MaxCalendars;
+using ThunderbirdCalendar::MaxEventsPerCalendar;
+using ThunderbirdCalendar::MaxJournalBytes;
+using ThunderbirdCalendar::applyJournalDeltas;
+using ThunderbirdCalendar::cacheDirectory;
+using ThunderbirdCalendar::journalCachePath;
+using ThunderbirdCalendar::journalRecordChecksum;
+using ThunderbirdCalendar::snapshotCachePath;
 
 QStringList profileLockDirectoryCandidates()
 {
@@ -291,39 +292,24 @@ void notifyPlasma()
     QCoreApplication::processEvents();
 }
 
-// staleCalendarIds is the sorted list of stale calendars after this revision.
-// It is part of every batch because the plugin cannot learn calendar-level state
-// from event deltas, and a calendar can become stale or healthy without any
-// event changing.
-void notifyEventDeltas(const QJsonArray &deltas, const QString &previousRevision, const QString &revision,
-                       const QJsonArray &staleCalendarIds)
+// Tells the Plasma provider that the cache moved from previousRevision to
+// revision. No event content is sent: the provider reads what changed from the
+// journal (or, after a snapshot rewrite, from the snapshot), so titles,
+// descriptions and locations never cross the session bus. staleCalendarIds is
+// the sorted list of stale calendars after this revision, because a calendar can
+// become stale or healthy without any event changing.
+void notifyRevision(const QString &previousRevision, const QString &revision, const QJsonArray &staleCalendarIds)
 {
-    // Emit an empty batch too when only non-event snapshot metadata changed.
-    // It advances the plugin's revision so the next real delta has a valid base.
-    const qsizetype batchCount = std::max<qsizetype>(1,
-        (deltas.size() + MaxDeltasPerSignal - 1) / MaxDeltasPerSignal);
-    const QDBusConnection bus = QDBusConnection::sessionBus();
-    for (qsizetype batchIndex = 0; batchIndex < batchCount; ++batchIndex) {
-        QJsonArray batch;
-        const qsizetype offset = batchIndex * MaxDeltasPerSignal;
-        const qsizetype end = std::min<qsizetype>(offset + MaxDeltasPerSignal, deltas.size());
-        for (qsizetype index = offset; index < end; ++index) {
-            batch.append(deltas.at(index));
-        }
-        const QJsonObject envelope{
-            {QStringLiteral("previousRevision"), previousRevision},
-            {QStringLiteral("revision"), revision},
-            {QStringLiteral("batchIndex"), static_cast<int>(batchIndex)},
-            {QStringLiteral("batchCount"), static_cast<int>(batchCount)},
-            {QStringLiteral("staleCalendarIds"), staleCalendarIds},
-            {QStringLiteral("deltas"), batch},
-        };
-        QDBusMessage signal = QDBusMessage::createSignal(
-            QString::fromLatin1(BusPath), QString::fromLatin1(BusInterface), QStringLiteral("EventsDelta"));
-        signal << QString::fromUtf8(QJsonDocument(envelope).toJson(QJsonDocument::Compact));
-        if (!bus.send(signal)) {
-            std::cerr << "Thunderbird Plasma Calendar: could not send EventsDelta D-Bus signal batch\n";
-        }
+    const QJsonObject envelope{
+        {QStringLiteral("previousRevision"), previousRevision},
+        {QStringLiteral("revision"), revision},
+        {QStringLiteral("staleCalendarIds"), staleCalendarIds},
+    };
+    QDBusMessage signal = QDBusMessage::createSignal(
+        QString::fromLatin1(BusPath), QString::fromLatin1(BusInterface), QStringLiteral("EventsRevision"));
+    signal << QString::fromUtf8(QJsonDocument(envelope).toJson(QJsonDocument::Compact));
+    if (!QDBusConnection::sessionBus().send(signal)) {
+        std::cerr << "Thunderbird Plasma Calendar: could not send EventsRevision D-Bus signal\n";
     }
     QCoreApplication::processEvents();
 }
@@ -432,23 +418,12 @@ QByteArray lastWrittenRevision;
 QJsonObject cachedSnapshot;
 bool hasCachedSnapshot = false;
 
-QString snapshotCachePath()
-{
-    return cacheDirectory() + QStringLiteral("/events.json");
-}
-
-QString journalCachePath()
-{
-    return cacheDirectory() + QStringLiteral("/events.journal");
-}
-
 qint64 journalRecordCount = 0;
 qint64 journalBytes = 0;
 bool journalReady = false;
 
 constexpr qint64 CompactJournalAfterRecords = 128;
 constexpr qint64 CompactJournalAfterBytes = 1024 * 1024;
-constexpr qint64 MaxJournalBytes = 16 * 1024 * 1024;
 
 bool syncFileDescriptor(int descriptor);
 bool syncParentDirectory(const QString &filePath, QString *error);
@@ -621,120 +596,6 @@ bool truncateJournal(const QString &path, qint64 size, QString *error)
     return true;
 }
 
-QByteArray journalRecordChecksum(QJsonObject record)
-{
-    record.remove(QStringLiteral("checksum"));
-    return QCryptographicHash::hash(
-        QJsonDocument(record).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex();
-}
-
-bool applyJournalDeltas(QJsonObject *snapshot, const QJsonArray &deltas, QString *error)
-{
-    QJsonArray calendars = snapshot->value(QStringLiteral("calendars")).toArray();
-    QHash<QString, int> calendarIndexes;
-    for (qsizetype index = 0; index < calendars.size(); ++index) {
-        const QString id = calendars.at(index).toObject().value(QStringLiteral("id")).toString();
-        if (!id.isEmpty()) {
-            calendarIndexes.insert(id, static_cast<int>(index));
-        }
-    }
-
-    QHash<QString, QHash<QString, QJsonObject>> grouped;
-    for (const QJsonValue &value : deltas) {
-        if (!value.isObject()) {
-            *error = QStringLiteral("journal delta is not an object");
-            return false;
-        }
-        const QJsonObject delta = value.toObject();
-        const QString operation = delta.value(QStringLiteral("operation")).toString();
-        const QString calendarId = delta.value(QStringLiteral("calendarId")).toString();
-        const QJsonObject event = delta.value(QStringLiteral("event")).toObject();
-        const QString uid = event.value(QStringLiteral("uid")).toString();
-        if ((operation != QStringLiteral("add") && operation != QStringLiteral("modify")
-             && operation != QStringLiteral("remove"))
-            || calendarId.isEmpty() || uid.isEmpty() || !calendarIndexes.contains(calendarId)) {
-            *error = QStringLiteral("journal contains an invalid delta or references an unknown calendar");
-            return false;
-        }
-        grouped[calendarId].insert(uid, delta);
-    }
-
-    for (auto group = grouped.cbegin(); group != grouped.cend(); ++group) {
-        const QString calendarId = group.key();
-        const int calendarIndex = calendarIndexes.value(calendarId);
-        QJsonObject calendar = calendars.at(calendarIndex).toObject();
-        const QJsonArray oldEvents = calendar.value(QStringLiteral("events")).toArray();
-        QHash<QString, QJsonObject> eventMap;
-        QStringList order;
-        eventMap.reserve(oldEvents.size() + group.value().size());
-        order.reserve(oldEvents.size() + group.value().size());
-        for (const QJsonValue &eventValue : oldEvents) {
-            const QJsonObject event = eventValue.toObject();
-            const QString uid = event.value(QStringLiteral("uid")).toString();
-            if (!uid.isEmpty() && !eventMap.contains(uid)) {
-                eventMap.insert(uid, event);
-                order.append(uid);
-            }
-        }
-
-        QStringList orderedUids = group.value().keys();
-        std::sort(orderedUids.begin(), orderedUids.end());
-        for (const QString &uid : std::as_const(orderedUids)) {
-            const QJsonObject delta = group.value().value(uid);
-            const QString operation = delta.value(QStringLiteral("operation")).toString();
-            const QJsonObject event = delta.value(QStringLiteral("event")).toObject();
-            const auto existing = eventMap.constFind(uid);
-
-            if (operation == QStringLiteral("remove")) {
-                if (existing == eventMap.cend()) {
-                    *error = QStringLiteral("journal removal references missing event '%1' in calendar '%2'")
-                        .arg(uid, calendarId);
-                    return false;
-                }
-                eventMap.remove(uid);
-            } else if (operation == QStringLiteral("add")) {
-                if (existing != eventMap.cend()) {
-                    *error = QStringLiteral("journal addition duplicates event '%1' in calendar '%2'")
-                        .arg(uid, calendarId);
-                    return false;
-                }
-                eventMap.insert(uid, event);
-                order.append(uid);
-            } else {
-                if (existing == eventMap.cend()) {
-                    *error = QStringLiteral("journal modification references missing event '%1' in calendar '%2'")
-                        .arg(uid, calendarId);
-                    return false;
-                }
-                const QJsonValue previousValue = delta.value(QStringLiteral("previous"));
-                if (previousValue.isObject() && existing.value() != previousValue.toObject()) {
-                    *error = QStringLiteral("journal modification has an unexpected previous value for event '%1'")
-                        .arg(uid);
-                    return false;
-                }
-                eventMap.insert(uid, event);
-            }
-        }
-
-        QJsonArray updatedEvents;
-        for (const QString &uid : std::as_const(order)) {
-            const auto event = eventMap.constFind(uid);
-            if (event != eventMap.cend()) {
-                updatedEvents.append(event.value());
-            }
-        }
-        if (updatedEvents.size() > MaxEventsPerCalendar) {
-            *error = QStringLiteral("replayed journal would exceed the event limit for calendar '%1'").arg(calendarId);
-            return false;
-        }
-        calendar.insert(QStringLiteral("events"), updatedEvents);
-        calendars.replace(calendarIndex, calendar);
-    }
-
-    snapshot->insert(QStringLiteral("calendars"), calendars);
-    return true;
-}
-
 bool writeSnapshotAtomically(const QString &path,
                              const QJsonObject &snapshot,
                              double *serializationMs,
@@ -821,31 +682,15 @@ bool loadRecoveryState(const QString &cachePath,
     journal.close();
     timings->journalFileBytes = contents.size();
 
-    const qsizetype headerEnd = contents.indexOf('\n');
-    if (headerEnd < 0) {
+    const ThunderbirdCalendar::JournalReplay replay =
+        ThunderbirdCalendar::replayJournalContents(contents, baseRevision, snapshot);
+    if (replay.outcome == ThunderbirdCalendar::JournalReplay::Outcome::Invalid) {
         timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
-        *error = QStringLiteral("recovery journal has no complete header");
+        *error = QStringLiteral("recovery %1").arg(replay.error);
         return false;
     }
-    QJsonParseError parseError{};
-    const QJsonDocument headerDocument = QJsonDocument::fromJson(contents.left(headerEnd), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !headerDocument.isObject()) {
-        timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
-        *error = QStringLiteral("recovery journal header is invalid");
-        return false;
-    }
-    const QJsonObject header = headerDocument.object();
-    if (header.value(QStringLiteral("type")).toString() != QStringLiteral("header")
-        || !header.value(QStringLiteral("baseRevision")).isString()) {
-        timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
-        *error = QStringLiteral("recovery journal header is invalid");
-        return false;
-    }
-
-    // A snapshot is atomically committed before a journal is reset. If a crash
-    // occurs between those operations, its revision no longer matches the old
-    // journal header. The snapshot therefore supersedes that entire old journal.
-    if (header.value(QStringLiteral("baseRevision")).toString() != baseRevision) {
+    if (replay.outcome == ThunderbirdCalendar::JournalReplay::Outcome::Superseded) {
+        // The snapshot supersedes the entire old journal: start a new one.
         QString journalError;
         if (!resetJournal(journalPath, baseRevision, &journalError)) {
             timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
@@ -858,66 +703,19 @@ bool loadRecoveryState(const QString &cachePath,
         timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
         return true;
     }
-
-    QString currentRevision = baseRevision;
-    qsizetype validBytes = headerEnd + 1;
-    qsizetype offset = validBytes;
-    qint64 recordsReplayed = 0;
-    while (offset < contents.size()) {
-        const qsizetype lineEnd = contents.indexOf('\n', offset);
-        if (lineEnd < 0) {
-            // An append interrupted by a process crash is unacknowledged. Keep
-            // all complete preceding records and discard only this torn tail.
-            QString truncateError;
-            if (!truncateJournal(journalPath, validBytes, &truncateError)) {
-                timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
-                *error = truncateError;
-                return false;
-            }
-            break;
-        }
-        const QByteArray line = contents.mid(offset, lineEnd - offset);
-        const QJsonDocument recordDocument = QJsonDocument::fromJson(line, &parseError);
-        if (parseError.error != QJsonParseError::NoError || !recordDocument.isObject()) {
+    if (replay.tornTail) {
+        // An append interrupted by a process crash is unacknowledged. All
+        // complete preceding records were kept; discard only the torn tail.
+        QString truncateError;
+        if (!truncateJournal(journalPath, replay.validBytes, &truncateError)) {
             timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
-            *error = QStringLiteral("recovery journal contains an invalid complete record at byte %1").arg(offset);
+            *error = truncateError;
             return false;
         }
-        const QJsonObject record = recordDocument.object();
-        const QString recordRevision = record.value(QStringLiteral("revision")).toString();
-        const QString previousRevision = record.value(QStringLiteral("previousRevision")).toString();
-        const QJsonValue deltasValue = record.value(QStringLiteral("deltas"));
-        if (record.value(QStringLiteral("type")).toString() != QStringLiteral("delta")
-            || previousRevision != currentRevision || recordRevision.isEmpty()
-            || !deltasValue.isArray()
-            || record.value(QStringLiteral("checksum")).toString().toLatin1() != journalRecordChecksum(record)) {
-            timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
-            *error = QStringLiteral("recovery journal chain or checksum is invalid at byte %1").arg(offset);
-            return false;
-        }
-        const QString expectedRevision = ThunderbirdCalendar::nextDeltaRevision(
-            currentRevision, deltasValue.toArray());
-        if (recordRevision != expectedRevision) {
-            timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
-            *error = QStringLiteral("recovery journal delta revision is invalid at byte %1").arg(offset);
-            return false;
-        }
-        QString applyError;
-        if (!applyJournalDeltas(snapshot, deltasValue.toArray(), &applyError)) {
-            timings->journalReplayMs += journalTimer.nsecsElapsed() / 1000000.0;
-            *error = QStringLiteral("could not replay recovery journal record: %1").arg(applyError);
-            return false;
-        }
-        const QString generatedAt = record.value(QStringLiteral("generatedAt")).toString();
-        if (!generatedAt.isEmpty()) {
-            snapshot->insert(QStringLiteral("generatedAt"), generatedAt);
-        }
-        snapshot->insert(QStringLiteral("contentRevision"), recordRevision);
-        currentRevision = recordRevision;
-        ++recordsReplayed;
-        validBytes = lineEnd + 1;
-        offset = validBytes;
     }
+    const QString currentRevision = replay.finalRevision;
+    const qsizetype validBytes = replay.validBytes;
+    const qint64 recordsReplayed = replay.recordsReplayed;
 
     journalRecordCount = recordsReplayed;
     journalBytes = validBytes;
@@ -1027,6 +825,139 @@ QJsonObject preserveStaleCalendarEvents(const QJsonObject &incoming, const QJson
     return merged;
 }
 
+// Appends one journal record for deltas, makes updatedSnapshot (the state after
+// them) the cached state, tells Plasma and compacts the journal when it has
+// grown. This is the one way an incremental change reaches the cache, whether it
+// came from a direct event change or from the difference between two snapshots.
+// On failure nothing has changed in memory, except that an interrupted append
+// forgets the cached state so that it is reloaded from disk.
+bool commitDeltaRecord(const QString &cachePath,
+                       const QString &journalPath,
+                       const QString &currentRevision,
+                       QJsonObject updatedSnapshot,
+                       const QJsonArray &deltas,
+                       HostTimings *timings,
+                       QString *errorCode,
+                       QString *error)
+{
+    QElapsedTimer phase;
+    timings->eventDeltaCount = deltas.size();
+    const QString generatedAt = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    updatedSnapshot.insert(QStringLiteral("generatedAt"), generatedAt);
+
+    phase.start();
+    const QString previousRevision = currentRevision;
+    const QString revision = ThunderbirdCalendar::nextDeltaRevision(previousRevision, deltas);
+    timings->contentHashMs += phase.nsecsElapsed() / 1000000.0;
+    timings->revision = revision;
+    updatedSnapshot.insert(QStringLiteral("contentRevision"), revision);
+
+    QJsonObject record{
+        {QStringLiteral("type"), QStringLiteral("delta")},
+        {QStringLiteral("previousRevision"), previousRevision},
+        {QStringLiteral("revision"), revision},
+        {QStringLiteral("generatedAt"), generatedAt},
+        {QStringLiteral("deltas"), deltas},
+    };
+    record.insert(QStringLiteral("checksum"), QString::fromLatin1(journalRecordChecksum(record)));
+
+    phase.restart();
+    const QByteArray recordLine = QJsonDocument(record).toJson(QJsonDocument::Compact) + '\n';
+    timings->journalSerializationMs = phase.nsecsElapsed() / 1000000.0;
+    timings->journalWriteBytes = recordLine.size();
+
+    if (recordLine.size() > MaxJournalBytes) {
+        *errorCode = QStringLiteral("JOURNAL_RECORD_TOO_LARGE");
+        *error = QStringLiteral("event-change journal record exceeds the %1 MiB safety limit")
+            .arg(MaxJournalBytes / (1024 * 1024));
+        return false;
+    }
+
+    if (journalBytes + recordLine.size() > MaxJournalBytes) {
+        if (journalRecordCount > 0) {
+            QString compactError;
+            if (!compactJournal(cachePath, journalPath, cachedSnapshot, currentRevision, timings, &compactError)) {
+                *errorCode = QStringLiteral("JOURNAL_COMPACTION_FAILED");
+                *error = QStringLiteral("event journal reached its safety limit and could not be compacted: %1")
+                    .arg(compactError);
+                return false;
+            }
+        }
+        if (journalBytes + recordLine.size() > MaxJournalBytes) {
+            *errorCode = QStringLiteral("JOURNAL_RECORD_TOO_LARGE");
+            *error = QStringLiteral("event-change record plus journal header exceeds the %1 MiB recovery limit")
+                .arg(MaxJournalBytes / (1024 * 1024));
+            return false;
+        }
+    }
+
+    phase.restart();
+    double appendMs = 0.0;
+    double fsyncMs = 0.0;
+    QString appendError;
+    const bool appended = appendJournalRecord(journalPath, recordLine, &appendMs, &fsyncMs, &appendError);
+    timings->journalAppendMs = appendMs;
+    timings->journalFsyncMs = fsyncMs;
+    if (!appended) {
+        // A failed append may leave an incomplete tail. Reloading from disk on
+        // the next request will replay complete records and truncate only that
+        // unacknowledged tail before accepting another change.
+        hasCachedSnapshot = false;
+        cachedSnapshot = {};
+        lastWrittenRevision.clear();
+        journalReady = false;
+        *errorCode = QStringLiteral("JOURNAL_APPEND_FAILED");
+        *error = appendError;
+        return false;
+    }
+
+    ++journalRecordCount;
+    journalBytes += recordLine.size();
+    timings->journalRecordCount = journalRecordCount;
+    timings->journalFileBytes = journalBytes;
+    timings->cacheWriteBytes = recordLine.size();
+
+    // The journal record has been fsync'd, so it is durable before D-Bus
+    // delivery and before the native-messaging acknowledgement is returned.
+    lastWrittenRevision = QByteArray::fromHex(revision.toLatin1());
+    cachedSnapshot = updatedSnapshot;
+    hasCachedSnapshot = true;
+
+    phase.restart();
+    notifyRevision(previousRevision, revision,
+                   staleCalendarIdArray(cachedSnapshot.value(QStringLiteral("calendars")).toArray()));
+    timings->dbusNotifyMs = phase.nsecsElapsed() / 1000000.0;
+
+    if (journalRecordCount >= CompactJournalAfterRecords || journalBytes >= CompactJournalAfterBytes) {
+        QString compactError;
+        if (!compactJournal(cachePath, journalPath, cachedSnapshot, revision, timings, &compactError)) {
+            // The record is already durable in the journal and has been announced.
+            // Keep it as the recovery source and retry compaction later.
+            std::cerr << "Thunderbird Plasma Calendar: journal compaction deferred: "
+                      << compactError.toStdString() << "\n";
+        }
+    }
+    timings->journalRecordCount = journalRecordCount;
+    timings->journalFileBytes = journalBytes;
+    timings->journalCompacted = (journalRecordCount == 0);
+    return true;
+}
+
+// What a snapshot says about its calendars apart from their events: the set and
+// order of calendars and each one's name, colour, status and so on. A change here
+// is not an event delta and needs the snapshot to be rewritten.
+QJsonArray calendarMetadata(const QJsonObject &snapshot)
+{
+    QJsonArray result;
+    const QJsonArray calendars = snapshot.value(QStringLiteral("calendars")).toArray();
+    for (const QJsonValue &value : calendars) {
+        QJsonObject calendar = value.toObject();
+        calendar.remove(QStringLiteral("events"));
+        result.append(calendar);
+    }
+    return result;
+}
+
 bool acceptSnapshot(const QJsonObject &message,
                     QString *error,
                     QString *errorCode,
@@ -1100,7 +1031,18 @@ bool acceptSnapshot(const QJsonObject &message,
     const QString revision = QString::fromLatin1(digest.toHex());
     timings->revision = revision;
 
-    if (hasCachedSnapshot && digest == contentDigest(cachedSnapshot) && QFile::exists(cachePath)) {
+    // Include both sides of the full-snapshot equality check in the hash
+    // measurement. The incoming and cached snapshots are each normalised and
+    // hashed; omitting the cached side understated the cost of this path.
+    const bool cachedSnapshotFileExists = QFile::exists(cachePath);
+    QByteArray cachedDigest;
+    if (hasCachedSnapshot && cachedSnapshotFileExists) {
+        phase.restart();
+        cachedDigest = contentDigest(cachedSnapshot);
+        timings->contentHashMs += phase.nsecsElapsed() / 1000000.0;
+    }
+
+    if (hasCachedSnapshot && digest == cachedDigest && cachedSnapshotFileExists) {
         timings->unchanged = true;
         timings->revision = cachedSnapshot.value(QStringLiteral("contentRevision")).toString();
         if (timings->revision.isEmpty()) {
@@ -1127,9 +1069,38 @@ bool acceptSnapshot(const QJsonObject &message,
         QHash<QString, IndexedEvent> previousEvents;
         phase.restart();
         previousEvents = indexEvents(cachedSnapshot);
+        timings->eventIndexMs = phase.nsecsElapsed() / 1000000.0;
+
+        phase.restart();
         deltas = eventDeltas(previousEvents, snapshot);
         timings->eventDiffMs = phase.nsecsElapsed() / 1000000.0;
         timings->eventDeltaCount = deltas.size();
+    }
+
+    // When only events differ from the cached state, the difference is journalled
+    // like a direct change instead of rewriting the whole snapshot. This is far
+    // cheaper than serialising and committing every event again, and the Plasma
+    // provider reads the same journal record. A change to the calendars
+    // themselves (their number, names, colours, status) cannot be expressed as
+    // event deltas and falls through to a full rewrite, as does a record that
+    // cannot be journalled.
+    if (incrementalUpdate && !deltas.isEmpty()
+        && calendarMetadata(cachedSnapshot) == calendarMetadata(snapshot)) {
+        const QString journalRevision = cachedSnapshot.value(QStringLiteral("contentRevision")).toString();
+        QString journalError;
+        if (!journalRevision.isEmpty() && ensureJournalReady(journalPath, journalRevision, &journalError)) {
+            QJsonObject updatedSnapshot = cachedSnapshot;
+            updatedSnapshot.insert(QStringLiteral("calendars"), snapshot.value(QStringLiteral("calendars")));
+            QString commitCode;
+            QString commitError;
+            if (commitDeltaRecord(cachePath, journalPath, journalRevision, updatedSnapshot, deltas, timings,
+                                  &commitCode, &commitError)) {
+                return true;
+            }
+            std::cerr << "Thunderbird Plasma Calendar: could not journal the snapshot's event changes ("
+                      << commitCode.toStdString() << ": " << commitError.toStdString()
+                      << "); rewriting the snapshot instead\n";
+        }
     }
 
     QJsonObject persistedSnapshot = snapshot;
@@ -1169,8 +1140,10 @@ bool acceptSnapshot(const QJsonObject &message,
 
     phase.restart();
     if (incrementalUpdate) {
-        notifyEventDeltas(deltas, previousRevision, revision,
-                          staleCalendarIdArray(cachedSnapshot.value(QStringLiteral("calendars")).toArray()));
+        // The journal was reset with the new snapshot as its base, so the
+        // provider reloads from the snapshot instead of reading journal records.
+        notifyRevision(previousRevision, revision,
+                       staleCalendarIdArray(cachedSnapshot.value(QStringLiteral("calendars")).toArray()));
     } else {
         notifyPlasma();
     }
@@ -1406,109 +1379,9 @@ bool acceptEventChanges(const QJsonObject &message,
         return true;
     }
 
-    timings->eventDeltaCount = deltas.size();
     QJsonObject updatedSnapshot = cachedSnapshot;
     updatedSnapshot.insert(QStringLiteral("calendars"), calendars);
-    const QString generatedAt = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
-    updatedSnapshot.insert(QStringLiteral("generatedAt"), generatedAt);
-
-    phase.restart();
-    const QString previousRevision = currentRevision;
-    const QString revision = ThunderbirdCalendar::nextDeltaRevision(previousRevision, deltas);
-    timings->contentHashMs += phase.nsecsElapsed() / 1000000.0;
-    timings->revision = revision;
-    updatedSnapshot.insert(QStringLiteral("contentRevision"), revision);
-
-    QJsonObject record{
-        {QStringLiteral("type"), QStringLiteral("delta")},
-        {QStringLiteral("previousRevision"), previousRevision},
-        {QStringLiteral("revision"), revision},
-        {QStringLiteral("generatedAt"), generatedAt},
-        {QStringLiteral("deltas"), deltas},
-    };
-    record.insert(QStringLiteral("checksum"), QString::fromLatin1(journalRecordChecksum(record)));
-
-    phase.restart();
-    const QByteArray recordLine = QJsonDocument(record).toJson(QJsonDocument::Compact) + '\n';
-    timings->journalSerializationMs = phase.nsecsElapsed() / 1000000.0;
-    timings->journalWriteBytes = recordLine.size();
-
-    if (recordLine.size() > MaxJournalBytes) {
-        *errorCode = QStringLiteral("JOURNAL_RECORD_TOO_LARGE");
-        *error = QStringLiteral("event-change journal record exceeds the %1 MiB safety limit")
-            .arg(MaxJournalBytes / (1024 * 1024));
-        return false;
-    }
-
-    if (journalBytes + recordLine.size() > MaxJournalBytes) {
-        if (journalRecordCount > 0) {
-            QString compactError;
-            if (!compactJournal(cachePath, journalPath, cachedSnapshot, currentRevision, timings, &compactError)) {
-                *errorCode = QStringLiteral("JOURNAL_COMPACTION_FAILED");
-                *error = QStringLiteral("event journal reached its safety limit and could not be compacted: %1")
-                    .arg(compactError);
-                return false;
-            }
-        }
-        if (journalBytes + recordLine.size() > MaxJournalBytes) {
-            *errorCode = QStringLiteral("JOURNAL_RECORD_TOO_LARGE");
-            *error = QStringLiteral("event-change record plus journal header exceeds the %1 MiB recovery limit")
-                .arg(MaxJournalBytes / (1024 * 1024));
-            return false;
-        }
-    }
-
-    phase.restart();
-    double appendMs = 0.0;
-    double fsyncMs = 0.0;
-    QString appendError;
-    if (!appendJournalRecord(journalPath, recordLine, &appendMs, &fsyncMs, &appendError)) {
-        // A failed append may leave an incomplete tail. Reloading from disk on
-        // the next request will replay complete records and truncate only that
-        // unacknowledged tail before accepting another direct change.
-        hasCachedSnapshot = false;
-        cachedSnapshot = {};
-        lastWrittenRevision.clear();
-        journalReady = false;
-        *errorCode = QStringLiteral("JOURNAL_APPEND_FAILED");
-        *error = appendError;
-        timings->journalAppendMs = appendMs;
-        timings->journalFsyncMs = fsyncMs;
-        return false;
-    }
-    timings->journalAppendMs = appendMs;
-    timings->journalFsyncMs = fsyncMs;
-
-    ++journalRecordCount;
-    journalBytes += recordLine.size();
-    timings->journalRecordCount = journalRecordCount;
-    timings->journalFileBytes = journalBytes;
-    timings->cacheWriteBytes = recordLine.size();
-
-    // The journal record has been fsync'd, so it is durable before D-Bus
-    // delivery and before the native-messaging acknowledgement is returned.
-    lastWrittenRevision = QByteArray::fromHex(revision.toLatin1());
-    cachedSnapshot = updatedSnapshot;
-    hasCachedSnapshot = true;
-
-    phase.restart();
-    notifyEventDeltas(deltas, previousRevision, revision,
-                      staleCalendarIdArray(cachedSnapshot.value(QStringLiteral("calendars")).toArray()));
-    timings->dbusNotifyMs = phase.nsecsElapsed() / 1000000.0;
-
-    if (journalRecordCount >= CompactJournalAfterRecords || journalBytes >= CompactJournalAfterBytes) {
-        QString compactError;
-        if (!compactJournal(cachePath, journalPath, cachedSnapshot, revision, timings, &compactError)) {
-            // The delta is already durable in the journal and has been sent to
-            // Plasma. Keep it as the recovery source and retry compaction later.
-            std::cerr << "Thunderbird Plasma Calendar: journal compaction deferred: "
-                      << compactError.toStdString() << "\n";
-        }
-    }
-    timings->journalRecordCount = journalRecordCount;
-    timings->journalFileBytes = journalBytes;
-    timings->journalCompacted = (journalRecordCount == 0);
-    return true;
+    return commitDeltaRecord(cachePath, journalPath, currentRevision, updatedSnapshot, deltas, timings, errorCode, error);
 }
 
 QJsonObject makeResponse(bool ok,
