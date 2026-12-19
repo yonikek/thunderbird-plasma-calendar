@@ -92,6 +92,9 @@ def main() -> int:
         default_env.pop(LIMIT_VARIABLE, None)
         default_env["XDG_CACHE_HOME"] = root
         default_env["XDG_RUNTIME_DIR"] = str(runtime)
+        # The host announces every change on the session bus. Point it at a bus that does
+        # not exist, so that the test never reaches the user's real session.
+        default_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime}/no-session-bus"
         limited_env = dict(default_env, **{LIMIT_VARIABLE: str(LIMIT)})
         snapshot_file = Path(root) / "plasma-thunderbird-calendar" / "events.json"
 

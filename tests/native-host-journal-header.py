@@ -86,6 +86,9 @@ def main() -> int:
         env = os.environ.copy()
         env["XDG_CACHE_HOME"] = root
         env["XDG_RUNTIME_DIR"] = str(runtime)
+        # The host announces every change on the session bus. Point it at a bus that does
+        # not exist, so that the test never reaches the user's real session.
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime}/no-session-bus"
         cache = Path(root) / "plasma-thunderbird-calendar"
         snapshot_file = cache / "events.json"
         journal_file = cache / "events.journal"

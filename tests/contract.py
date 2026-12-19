@@ -8,6 +8,10 @@ compiler checks: model roles, QML members, configuration keys, D-Bus signals,
 the native host's name and the extension's identifier, and error codes. A
 rename that misses one side breaks the feature without breaking any other test.
 
+It also checks test hygiene: the host and the provider announce changes on the
+D-Bus session bus, so a test that starts either without isolating the bus would
+send signals to the user's real session (and could receive theirs).
+
 Usage: contract.py /path/to/source-root
 """
 from __future__ import annotations
@@ -128,13 +132,27 @@ def main() -> int:
         check(f'"{code}"' in host_cpp or code in created_by_extension,
               f"the extension handles the error code {code}, which neither the host nor the extension produces")
 
+    # --- Tests must not reach the user's real D-Bus session ------------------------------
+    for script in sorted((root / "tests").glob("native-host-*.py")):
+        text = script.read_text(encoding="utf-8")
+        if script.name == "native-host-event-deltas.py":
+            check("dbus-run-session" in text, f"{script.name} must run inside its own D-Bus session")
+        else:
+            check("DBUS_SESSION_BUS_ADDRESS" in text,
+                  f"{script.name} starts the native host without isolating the D-Bus session bus")
+    for source in sorted((root / "tests").glob("*.cpp")):
+        text = source.read_text(encoding="utf-8")
+        if "ThunderbirdCalendarEventsPlugin" in text or "CalendarConfigModel" in text:
+            check('qputenv("DBUS_SESSION_BUS_ADDRESS"' in text,
+                  f"{source.name} uses D-Bus code without isolating the session bus")
+
     if failures:
         print("Contract test failed:", file=sys.stderr)
         for failure in failures:
             print(f"  - {failure}", file=sys.stderr)
         return 1
     print(f"Contract test passed: {len(roles)} model roles, {len(members)} QML members, the configuration, "
-          f"D-Bus signals {sorted(emitted)}, native messaging names and {len(codes)} error codes agree.")
+          f"D-Bus signals {sorted(emitted)}, native messaging names and {len(codes)} error codes agree, and no test reaches the real session bus.")
     return 0
 
 
