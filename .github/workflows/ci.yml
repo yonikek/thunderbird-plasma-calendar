@@ -34,6 +34,8 @@ jobs:
           for f in extension/manifest.json extension/experiments/schema.json; do
             python3 -m json.tool "$f" > /dev/null
           done
+      - name: Contract test (names shared between the components)
+        run: python3 tests/contract.py .
       - name: Run extension tests
         run: |
           for t in tests/*.cjs; do
@@ -70,15 +72,16 @@ jobs:
         run: ctest --test-dir build --output-on-failure --parallel 2
 
   # Builds the flake's package (which also builds the XPI) and evaluates the
-  # NixOS module and the rest of the flake.
+  # NixOS module and the rest of the flake. The NixOS module test boots virtual
+  # machines and has its own job below.
   nix:
     name: Nix flake
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
-      - name: Check flake
-        run: nix flake check --print-build-logs
+      - name: Evaluate flake
+        run: nix flake check --no-build
       - name: Build package
         run: nix build .#default --print-build-logs
       - name: Check installed files
@@ -86,3 +89,22 @@ jobs:
           test -x result/bin/thunderbird-calendar-native-host
           test -f result/share/thunderbird-plasma-calendar/thunderbird-plasma-calendar.xpi
           test -f result/share/mozilla/native-messaging-hosts/org.kde.plasma.thunderbird_calendar.json
+
+  # Boots NixOS virtual machines with the module enabled and disabled, checks
+  # what it installs, and runs the host's tests against the installed binary.
+  nixos-module:
+    name: NixOS module (VM test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            system-features = nixos-test benchmark big-parallel kvm
+      - name: Run the NixOS module test
+        run: nix build .#checks.x86_64-linux.nixos-module --print-build-logs

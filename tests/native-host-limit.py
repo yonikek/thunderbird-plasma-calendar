@@ -31,6 +31,9 @@ def main() -> int:
         runtime_dir.mkdir(mode=0o700)
         runtime_dir.chmod(0o700)
         env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+        # The host announces every change on the session bus. Point it at a bus that does
+        # not exist, so that the test never reaches the user's real session.
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/no-session-bus"
         completed = subprocess.run(
             [host], input=frame, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, check=False

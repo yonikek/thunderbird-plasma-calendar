@@ -35,17 +35,17 @@ After building, run every test through CTest:
 ctest --test-dir build --output-on-failure
 ```
 
-The tests fall into three groups:
+The tests fall into four groups:
 
 | Group | Registered from | Select with |
 | --- | --- | --- |
-| Qt tests (floating time, stale visibility, cache retry, revision chain, journal replay, Plasma provider) | `tests/*.cpp` | `ctest -L qt` |
-| Extension tests (Node.js mocks) and the XPI check | `tests/*.cjs`, `tests/xpi-version.py` | `ctest -L extension` |
+| Qt tests (floating time, stale visibility, cache retry, revision chain, journal replay, Plasma provider, settings-page model) | `tests/*.cpp` | `ctest -L qt` |
+| Extension tests (Node.js mocks, including the options page), the XPI check and the contract test | `tests/*.cjs`, `tests/xpi-version.py`, `tests/contract.py` | `ctest -L extension` |
 | Native-host tests (Python, driving the real host binary) | `tests/native-host-*.py` | `ctest -L native-host` |
 
-The Node.js and Python tests are found by file name when CMake configures, so a new `tests/*.cjs` or `tests/native-host-*.py` file is registered without editing `CMakeLists.txt`. The extension tests need Node.js. The D-Bus event-delta test also needs `dbus-run-session`, `dbus-monitor` and `dbus-send`. When one of these is missing, CMake prints a warning and does not register the affected tests. The host tests run against private temporary cache and runtime directories, so they neither read nor modify your real cache.
+The Node.js and Python tests are found by file name when CMake configures, so a new `tests/*.cjs` or `tests/native-host-*.py` file is registered without editing `CMakeLists.txt`. The extension tests need Node.js. The D-Bus event-delta test also needs `dbus-run-session`, `dbus-monitor` and `dbus-send`. When one of these is missing, CMake prints a warning and does not register the affected tests. The host tests run against private temporary cache and runtime directories and point the host at a D-Bus session bus that does not exist (the host announces every change on the session bus), so they neither read nor modify your real cache nor send signals to your real session. `native-host-event-deltas.py` creates its own session with `dbus-run-session` instead, and the Qt tests that use D-Bus code set an unreachable bus address. `tests/contract.py` fails if a test that starts the host or uses the provider or the settings model does not do this, so a new test cannot reintroduce the leak.
 
-The Nix package builds with `BUILD_TESTING=OFF` and does not run the tests; use a development checkout or the CI workflow for that.
+The Nix package builds with `BUILD_TESTING=OFF` and does not run the tests; use a development checkout or the CI workflow for that. The NixOS module has its own VM test, described [below](#nixos-module-test).
 
 The sections below describe each group and how to run its tests on their own.
 
@@ -60,9 +60,10 @@ node tests/background-ack.cjs
 node tests/background-errors.cjs
 node tests/background-reconnect.cjs
 node tests/native-message-limit.cjs
+node tests/options-page.cjs
 ```
 
-They cover reconnecting after an unresponsive native host, settings clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries.
+They cover reconnecting after an unresponsive native host, settings clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries. `options-page.cjs` runs the real options page script and settings module against a minimal fake DOM built from the ids in `options.html`: it covers the stored values shown, the limits on both controls of each number, the length controls that follow the export and truncation switches, the slider and number field staying in step, clamping and status messages, saves kept in order, submitting, restoring defaults, the advanced section and storage failures. `background-errors.cjs` also checks that a snapshot the host refuses as above its cache limit is reported and not retried.
 
 ### C++ and native-host tests
 
@@ -76,13 +77,16 @@ ctest --test-dir build --output-on-failure
 
 The Qt tests cover floating-time parsing under `Europe/London`, `America/New_York` and `Asia/Tokyo`, stale-event visibility and the stale-calendar list of revision announcements, cache retry behaviour, deterministic revision-chain hashing, the journal code shared by the host and the provider (applying deltas, transactional replay, torn tails, superseded and invalid journals, finding a journal tail), and the real Plasma provider driven by revision announcements (`thunderbird-calendar-plugin-stale-transitions`: calendars becoming stale or healthy, alone or together with event changes, while stale events are hidden or shown; multi-record revisions; lost announcements recovered by polling; compaction before a queued announcement is processed; exact notification counts for a single modification among unchanged events; loading on the worker thread, with announcements and range changes arriving during a load; unannounced changes found by the file watches and by the poll timer; and the snapshot size limit). Most of these tests make the provider run its loads inline (`setSynchronousLoading(true)`), so that a request has its effect when it returns; the tests of the background path use the real worker thread and wait for the event loop. The two monitoring tests need up to a couple of seconds, and the file-watch test needs working inotify.
 
-After building the native host, run the frame-size and timing tests:
+`calendar-config-model.cpp` tests the model behind the calendar selection page of the Plasma settings: the calendars it lists (a calendar without an id is skipped, one without a name shows its id), a saved selection applying as saved (including an explicitly empty one), single-row change notifications, what `saveConfig()` writes and a new model reads back, reloading, invalid indexes and the role names, and snapshots that are not JSON or above the size limit. It runs without a D-Bus session.
+
+After building the native host, run the frame-size, timing, stale-calendar, journal-header and snapshot-limit tests. The last one lowers the host's limit on `events.json` to check that an oversized snapshot is refused with `SNAPSHOT_TOO_LARGE` and that an oversized cache file is not used and is replaced by the next full snapshot:
 
 ```sh
 python3 tests/native-host-limit.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-timing.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-stale-calendars.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-journal-header.py ./build/bin/thunderbird-calendar-native-host
+python3 tests/native-host-snapshot-limit.py ./build/bin/thunderbird-calendar-native-host
 ```
 
 The D-Bus event-delta integration test requires `dbus-run-session`, `dbus-monitor` and `dbus-send`:
@@ -92,6 +96,31 @@ python3 tests/native-host-event-deltas.py ./build/bin/thunderbird-calendar-nativ
 ```
 
 It exercises snapshot notification, revision announcements that carry no event content, the single-profile lock, snapshot diffing, journalling of events-only snapshot updates, direct add/modify/remove changes, date moves, journal replay, interrupted appends, compaction, restart recovery, a journal of an older snapshot being superseded, journals without a valid header, and missing-calendar recovery. It also verifies revision-chain hashes and snapshot checkpoints against an independent Python implementation, and includes a 50,000-event performance fixture whose full-snapshot measurements report content hashing, event indexing and event comparison separately.
+
+### Contract test
+
+The QML page, the C++ model behind it, the Plasma provider, the native host and the extension are built and tested separately, but share names that no compiler checks. `tests/contract.py` reads the sources and checks that they agree:
+
+- the roles the QML delegate requires, and the properties and methods it calls on the model, exist in the model, with matching argument counts and types;
+- the page declares what Plasma expects of a configuration page (`configurationChanged` and `saveConfig()`), and imports the QML module that CMake declares;
+- the settings page and the provider use the same configuration group and keys;
+- every D-Bus signal the provider listens for is emitted by the host or the settings page, and the provider declares the slots it connects;
+- the host manifest names the host the extension connects to, and allows the extension's identifier;
+- every error code the extension acts on is produced by the host or the extension.
+
+Run it with `python3 tests/contract.py .`. The QML page itself is not run: that would need a QtQuick session. The model it displays is covered by `tests/calendar-config-model.cpp`.
+
+### NixOS module test
+
+`nix/nixos-module-test.nix` boots two NixOS virtual machines, one with the module enabled and one without:
+
+```sh
+nix build .#checks.x86_64-linux.nixos-module --print-build-logs
+```
+
+It checks that the module installs the host, its manifest and the XPI where documented; that the manifest names the extension and points into the package selected with the `package` option; that the XPI carries the package version; that the Flatpak proxy unit keeps the usual search locations and adds the configured ones; that nothing is installed while the module is disabled; and that the installed host passes `native-host-journal-header.py`, `native-host-snapshot-limit.py` and `native-host-limit.py`. It needs KVM to run at a reasonable speed, so it is a separate CI job, and `nix flake check --no-build` only evaluates it. It does not start the user service, because that needs a graphical session.
+
+The snapshot limit test lowers the host's limit through `THUNDERBIRD_CALENDAR_TEST_MAX_SNAPSHOT_BYTES`. The variable can only lower the limit, never raise it above 64 MiB.
 
 ### Live integration check
 
@@ -110,8 +139,9 @@ Calendar-selection changes can trigger the upstream Plasma issue described in th
 
 `.github/workflows/ci.yml` runs on pushes to `main` or `master`, on pull requests and on demand:
 
-- **Extension (Node.js):** syntax check, JSON validation and the extension tests. This job needs only Node.js and finishes quickly.
+- **Extension (Node.js):** syntax check, JSON validation, the contract test and the extension tests, including the options page. This job needs only Node.js and Python and finishes quickly.
 - **Build and test (Arch Linux):** builds the native host, the plugin and the XPI with Qt 6 and KDE Frameworks 6, then runs the whole CTest suite, including the D-Bus integration test.
-- **Nix flake:** `nix flake check`, a build of the default package, and a check that the host binary, the host manifest and the XPI are installed.
+- **Nix flake:** `nix flake check --no-build` (evaluation, including the module test), a build of the default package, and a check that the host binary, the host manifest and the XPI are installed.
+- **NixOS module (VM test):** builds the module test with KVM enabled: see [NixOS module test](#nixos-module-test).
 
-To reproduce the second job locally, build as above and run `ctest --test-dir build --output-on-failure`.
+To reproduce the Arch job locally, build as above and run `ctest --test-dir build --output-on-failure`.
