@@ -88,6 +88,9 @@ def main() -> int:
         runtime_dir = os.path.join(cache_home, "runtime")
         os.mkdir(runtime_dir, 0o700)
         env["XDG_RUNTIME_DIR"] = runtime_dir
+        # The host announces every change on the session bus. Point it at a bus that does
+        # not exist, so that the test never reaches the user's real session.
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/no-session-bus"
         completed = subprocess.run(
             [sys.argv[1]], input=b"".join(frame(name, snap) for name, snap in frames),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False, timeout=30,
