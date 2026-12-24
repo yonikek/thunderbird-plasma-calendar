@@ -2,7 +2,8 @@
 """Exercise native-host snapshot diffing, journalling and D-Bus revision announcements.
 
 Usage: python3 tests/native-host-event-deltas.py /path/to/thunderbird-calendar-native-host
-The test creates its own private D-Bus session with dbus-run-session.
+The test creates its own private D-Bus session with dbus-run-session and a minimal bus
+configuration of its own, so it does not depend on the system's session.conf.
 """
 from __future__ import annotations
 
@@ -21,6 +22,24 @@ import time
 
 BUS_INTERFACE = "org.kde.ThunderbirdCalendar"
 BUS_PATH = "/org/kde/ThunderbirdCalendar"
+
+# The private session runs with this configuration instead of the system's
+# session.conf. The test then does not depend on /etc/dbus-1, which a build
+# sandbox (such as Nix's) does not have, or on a socket directory such as /tmp.
+# Monitoring needs the eavesdrop permissions.
+BUS_CONFIGURATION = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:dir={socket_directory}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
 
 
 def decode_dbus_string(argument: str) -> str:
@@ -1112,11 +1131,15 @@ def main() -> int:
         raise SystemExit("dbus-run-session is required to create an isolated D-Bus session for this test")
     env = os.environ.copy()
     env["TB_CALENDAR_TEST_PRIVATE_DBUS"] = "1"
-    return subprocess.run(
-        [dbus_run, "--", sys.executable, str(Path(__file__).resolve()), str(host_path)],
-        env=env,
-        check=False,
-    ).returncode
+    with tempfile.TemporaryDirectory(prefix="tbcal-bus-") as bus_directory:
+        configuration = Path(bus_directory) / "session.conf"
+        configuration.write_text(BUS_CONFIGURATION.format(socket_directory=bus_directory), encoding="utf-8")
+        return subprocess.run(
+            [dbus_run, f"--config-file={configuration}", "--",
+             sys.executable, str(Path(__file__).resolve()), str(host_path)],
+            env=env,
+            check=False,
+        ).returncode
 
 
 if __name__ == "__main__":
