@@ -71,9 +71,10 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: ctest --test-dir build --output-on-failure --parallel 2
 
-  # Builds the flake's package (which also builds the XPI) and evaluates the
-  # NixOS module and the rest of the flake. The NixOS module test boots virtual
-  # machines and has its own job below.
+  # Evaluates the flake, builds its package (which also builds the XPI) and runs
+  # the whole CTest suite against the Qt and KDE Frameworks of the pinned
+  # nixpkgs. The NixOS module test boots virtual machines and has its own job
+  # below.
   nix:
     name: Nix flake
     runs-on: ubuntu-latest
@@ -84,6 +85,8 @@ jobs:
         run: nix flake check --no-build
       - name: Build package
         run: nix build .#default --print-build-logs
+      - name: Run the test suite
+        run: nix build .#checks.x86_64-linux.tests --print-build-logs
       - name: Check installed files
         run: |
           test -x result/bin/thunderbird-calendar-native-host

@@ -578,8 +578,8 @@ void compactionBeforeAnnouncementIsProcessedReconciles()
     f.announce(f.chain, compactedRevision, ids({}));
     requireTitles(f.recorder.added, {"A2"},
                   "the compacted snapshot recovers the event whose journal record was removed before delivery");
-    requireTitles(f.recorder.modified, {"A1", "A2"},
-                  "snapshot recovery republishes the existing and newly discovered events to refresh Plasma's view");
+    requireTitles(f.recorder.modified, {"A2"},
+                  "snapshot recovery refreshes only what changed: the newly discovered event, not the unchanged A1");
     require(f.recorder.removed.isEmpty(), QStringLiteral("compaction recovery removes no events"));
     require(warningsAboutInvalidSnapshot == 0,
             QStringLiteral("a valid compacted snapshot is not reported as invalid"));
@@ -898,6 +898,177 @@ void oversizedSnapshotIsRefused()
     QFile::remove(path);
 }
 
+// Helpers for the tests below: events on different days, and many events.
+QJsonObject onDay(QJsonObject event, int day)
+{
+    const QString d = QStringLiteral("%1").arg(day, 2, 10, QLatin1Char('0'));
+    event.insert(QStringLiteral("start"), QStringLiteral("2026-11-%1T12:00:00.000Z").arg(d));
+    event.insert(QStringLiteral("end"), QStringLiteral("2026-11-%1T13:00:00.000Z").arg(d));
+    return event;
+}
+
+QList<QJsonObject> manyEvents(const QString &prefix, int count, int firstDay = 20, int days = 1)
+{
+    QList<QJsonObject> events;
+    events.reserve(count);
+    for (int index = 0; index < count; ++index) {
+        const QByteArray uid = QStringLiteral("%1:%2:").arg(prefix).arg(index).toLatin1();
+        const QByteArray title = QStringLiteral("%1 %2").arg(prefix).arg(index).toLatin1();
+        events.append(onDay(eventJson(uid.constData(), title.constData()), firstDay + index % days));
+    }
+    return events;
+}
+
+void rewriteAndPoll(Fixture &f, const QJsonObject &snapshot)
+{
+    writeSnapshot(snapshot);
+    require(QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection),
+            QStringLiteral("could not invoke onCachePoll"));
+}
+
+// 21. A snapshot that the host rewrote is compared with what Plasma has been
+//     shown, event by event. Only events that were added, removed or changed
+//     are sent; the others are not republished.
+void reconcileEmitsOnlyWhatChanged()
+{
+    QList<QJsonObject> events = manyEvents(QStringLiteral("e"), 32);
+    Fixture f(false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, events}}));
+    f.recorder.clear();
+
+    QList<QJsonObject> rewritten = events;
+    QJsonObject changed = rewritten.at(5);
+    changed.insert(QStringLiteral("title"), QStringLiteral("Changed event 5"));
+    rewritten[5] = changed;
+    rewritten.removeAt(9);
+    rewritten.append(eventJson("e:100:", "New event"));
+    rewriteAndPoll(f, snapshotJson({{QStringLiteral("a"), false, rewritten}}));
+
+    requireTitles(f.recorder.added, {"New event"}, "the new event is delivered by dataReady");
+    requireTitles(f.recorder.removed, {"e 9"}, "the removed event is removed");
+    requireTitles(f.recorder.modified, {"Changed event 5", "New event"},
+                  "the changed event, and the agenda refresh for the new one: none of the 30 unchanged events");
+    require(warningsAboutRecovery == 0, QStringLiteral("no recovery expected"));
+}
+
+// 22. A rewrite that changes no event sends nothing, however many events there are.
+void aRewriteThatChangesNoEventIsSilent()
+{
+    const QList<QJsonObject> events = manyEvents(QStringLiteral("e"), 50);
+    Fixture f(false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, events}}));
+    f.recorder.clear();
+
+    // A new calendar without events gives the snapshot a new revision.
+    rewriteAndPoll(f, snapshotJson({{QStringLiteral("a"), false, events}, {QStringLiteral("b"), false, {}}}));
+    require(f.recorder.silent(),
+            QStringLiteral("a rewrite that changes no event must not republish them, saw %1 added, %2 modified, %3 removed")
+                .arg(f.recorder.added.size()).arg(f.recorder.modified.size()).arg(f.recorder.removed.size()));
+
+    // The rewrite is remembered: the next poll finds nothing to do.
+    QMetaObject::invokeMethod(f.plugin.get(), "onCachePoll", Qt::DirectConnection);
+    require(f.recorder.silent(), QStringLiteral("a reconciled cache is not reconciled again"));
+}
+
+// 23. Many new events: dataReady() inserts them all, and one eventModified() per
+//     start date refreshes the agenda. A few new events are notified one by one.
+void bulkAdditionsAreNotifiedOncePerDate()
+{
+    {
+        Fixture f(false);
+        f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+        f.recorder.clear();
+        QList<QJsonObject> events = manyEvents(QStringLiteral("n"), 300, 21, 3);
+        events.prepend(eventJson("a:1:", "A1"));
+        rewriteAndPoll(f, snapshotJson({{QStringLiteral("a"), false, events}}));
+        require(f.recorder.added.size() == 300,
+                QStringLiteral("all 300 new events are delivered, saw %1").arg(f.recorder.added.size()));
+        require(f.recorder.modified.size() == 3,
+                QStringLiteral("one notification for each of the 3 start dates, saw %1").arg(f.recorder.modified.size()));
+        require(f.recorder.removed.isEmpty(), QStringLiteral("nothing is removed"));
+    }
+    {
+        Fixture f(false);
+        f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+        f.recorder.clear();
+        QList<QJsonObject> events = manyEvents(QStringLiteral("n"), 150, 21, 3);
+        events.prepend(eventJson("a:1:", "A1"));
+        rewriteAndPoll(f, snapshotJson({{QStringLiteral("a"), false, events}}));
+        require(f.recorder.added.size() == 150 && f.recorder.modified.size() == 150,
+                QStringLiteral("a few new events are notified one by one, saw %1 added and %2 modified")
+                    .arg(f.recorder.added.size()).arg(f.recorder.modified.size()));
+    }
+}
+
+// 24. A large update is delivered in slices, in order, with the event loop in
+//     between. The limit is two signals per slice, so the 1,000 events (ten
+//     dataReady chunks) need five slices.
+void largeUpdateIsDeliveredInSlices()
+{
+    Fixture f(false);
+    f.plugin->setEmissionSlice(1000, 2);
+    f.load(snapshotJson({{QStringLiteral("a"), false, manyEvents(QStringLiteral("big"), 1000)}}));
+    require(f.recorder.added.size() == 200,
+            QStringLiteral("the first slice delivers two chunks of 100 events, saw %1").arg(f.recorder.added.size()));
+    require(f.plugin->hasPendingWork(), QStringLiteral("the rest of the update must be waiting"));
+
+    waitUntilIdle(*f.plugin);
+    require(f.recorder.added.size() == 1000,
+            QStringLiteral("all events arrive, saw %1").arg(f.recorder.added.size()));
+    QStringList unique = f.recorder.added;
+    unique.removeDuplicates();
+    require(unique.size() == 1000, QStringLiteral("no event is delivered twice"));
+    require(f.recorder.removed.isEmpty() && f.recorder.modified.isEmpty(), QStringLiteral("a publication only delivers events"));
+}
+
+// 25. Plasma clears its model when it asks for another range. Signals that were
+//     still waiting belong to the old range and are dropped.
+void aNewRangeRequestDropsTheWaitingSignals()
+{
+    Fixture f(false);
+    f.plugin->setEmissionSlice(1000, 2);
+    f.load(snapshotJson({{QStringLiteral("a"), false, manyEvents(QStringLiteral("big"), 1000)}}));
+    require(f.recorder.added.size() == 200, QStringLiteral("the first slice is delivered"));
+
+    f.plugin->loadEventsForDateRange(QDate(2027, 1, 1), QDate(2027, 1, 31));
+    waitUntilIdle(*f.plugin);
+    require(f.recorder.added.size() == 200,
+            QStringLiteral("the chunks of the old range must not arrive after the request, saw %1").arg(f.recorder.added.size()));
+}
+
+// 26. Signals are delivered in the order in which they were produced, even
+//     when the update takes several slices: removals, then additions, then changes.
+void slicedDeliveryKeepsTheOrder()
+{
+    QList<QJsonObject> events = manyEvents(QStringLiteral("e"), 40);
+    Fixture f(false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, events}}));
+    f.recorder.clear();
+
+    QStringList order;
+    QObject::connect(f.plugin.get(), &CalendarEvents::CalendarEventsPlugin::eventRemoved, f.plugin.get(),
+                     [&order](const QString &) { order << QStringLiteral("removed"); });
+    QObject::connect(f.plugin.get(), &CalendarEvents::CalendarEventsPlugin::dataReady, f.plugin.get(),
+                     [&order](const QMultiHash<QDate, CalendarEvents::EventData> &) { order << QStringLiteral("dataReady"); });
+    QObject::connect(f.plugin.get(), &CalendarEvents::CalendarEventsPlugin::eventModified, f.plugin.get(),
+                     [&order](const CalendarEvents::EventData &) { order << QStringLiteral("modified"); });
+
+    f.plugin->setEmissionSlice(1000, 1);
+    QList<QJsonObject> rewritten = events;
+    QJsonObject changed = rewritten.at(3);
+    changed.insert(QStringLiteral("title"), QStringLiteral("Changed"));
+    rewritten[3] = changed;
+    rewritten.removeAt(7);
+    rewritten.append(eventJson("e:100:", "New event"));
+    rewriteAndPoll(f, snapshotJson({{QStringLiteral("a"), false, rewritten}}));
+    waitUntilIdle(*f.plugin);
+
+    const QStringList expected{QStringLiteral("removed"), QStringLiteral("dataReady"), QStringLiteral("modified"),
+                               QStringLiteral("modified")};
+    require(order == expected,
+            QStringLiteral("expected %1 but saw %2").arg(expected.join(QLatin1Char(',')), order.join(QLatin1Char(','))));
+}
+
 int main(int argc, char **argv)
 {
     // The provider locates its cache and configuration through the XDG
@@ -934,12 +1105,19 @@ int main(int argc, char **argv)
     unannouncedChangeIsFoundByTheFileWatch();
     unannouncedChangeIsFoundByThePollTimer();
     oversizedSnapshotIsRefused();
+    reconcileEmitsOnlyWhatChanged();
+    aRewriteThatChangesNoEventIsSilent();
+    bulkAdditionsAreNotifiedOncePerDate();
+    largeUpdateIsDeliveredInSlices();
+    aNewRangeRequestDropsTheWaitingSignals();
+    slicedDeliveryKeepsTheOrder();
 
     std::cout << "Plugin tests passed: stale and healthy transitions, journalled changes read without the snapshot, "
                  "announcements covering several records, lost announcements recovered by the poll, compaction before "
                  "notification processing, exact single-event modification notifications, unfollowable announcements, "
                  "invalid stale lists, recovery through the cache poll, untrustworthy or superseded cache files, loading "
                  "on a worker thread, announcements and range changes during a load, detection of unannounced changes by "
-                 "file watches and by the poll timer, and the snapshot size limit.\n";
+                 "file watches and by the poll timer, the snapshot size limit, reconciliation that sends only what "
+                 "changed, notification once per date for bulk additions, and delivery in ordered slices.\n";
     return 0;
 }
