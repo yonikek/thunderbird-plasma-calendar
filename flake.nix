@@ -17,11 +17,14 @@
           xdg-native-messaging-proxy = pkgs.callPackage ./nix/xdg-native-messaging-proxy.nix { };
         });
 
-      # The NixOS module test boots virtual machines; build it explicitly with
-      #   nix build .#checks.x86_64-linux.nixos-module
-      # (it needs KVM to run at a reasonable speed). `nix flake check` builds it too.
+      # `nix flake check` builds both checks.
+      #   tests         the whole CTest suite, in the Nix sandbox
+      #   nixos-module  boots virtual machines (needs KVM to run at a reasonable speed)
+      # Build one explicitly with, for example,
+      #   nix build .#checks.x86_64-linux.tests
       checks = forAllSystems (system:
         let pkgs = import nixpkgs { inherit system; }; in {
+          tests = import ./nix/tests.nix { inherit pkgs; package = self.packages.${system}.default; };
           nixos-module = import ./nix/nixos-module-test.nix { inherit pkgs self; };
         });
 

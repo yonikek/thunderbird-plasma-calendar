@@ -7,6 +7,7 @@
 #include <QDate>
 #include <QElapsedTimer>
 #include <QFileSystemWatcher>
+#include <QHash>
 #include <QMultiHash>
 #include <QSet>
 #include <QString>
@@ -15,6 +16,8 @@
 #include <QTimer>
 
 #include <atomic>
+#include <deque>
+#include <memory>
 
 class ThunderbirdCalendarEventsPlugin final : public CalendarEvents::CalendarEventsPlugin
 {
@@ -35,6 +38,12 @@ public:
     // the outcome of a request right after making it. The provider loads on a
     // worker thread unless this is set.
     void setSynchronousLoading(bool synchronous);
+    // Limits one slice of signal delivery (see the emission queue below): it
+    // ends after budgetMs milliseconds or maxTasks signals, whichever comes
+    // first. Tests lower the limits to make a small update take several slices;
+    // setting limits also turns slicing on in synchronous mode, where signals
+    // are otherwise delivered in full before a request returns.
+    void setEmissionSlice(int budgetMs, int maxTasks);
 
 private Q_SLOTS:
     void onEventsChanged();
@@ -68,6 +77,45 @@ private:
         quint64 dataReadyMaxCallIndex = 0;
     };
 
+    // Everything Plasma is told reaches it through an ordered queue, drained in
+    // slices. Delivering a signal costs the shell's main thread anything from
+    // fractions of a millisecond to several milliseconds (its calendar model
+    // searches its events for every signal), so delivering ten thousand of
+    // them at once freezes the shell for many seconds. A slice ends after a time
+    // budget and the rest follows from the event loop, which can paint and
+    // handle input in between. The queue is first-in first-out, so Plasma sees
+    // the same signals in the same order as with immediate delivery.
+    struct EmissionBatch
+    {
+        QString source;
+        SignalEmissionTimings timings;
+        quint64 removalCount = 0;
+        quint64 expectedRemovals = 0;
+        quint64 tasks = 0;  // signals queued, not counting the closing summary
+        quint64 slices = 0; // slices in which the batch had a signal delivered
+        qint64 maxSliceNs = 0;
+        QElapsedTimer wall; // from the creation of the batch to its last signal
+    };
+
+    struct EmissionTask
+    {
+        enum class Kind { Removed, Modified, DataReady, Summary };
+        Kind kind = Kind::Summary;
+        std::shared_ptr<EmissionBatch> batch;
+        QString uid;                                         // Removed
+        CalendarEvents::EventData event;                     // Modified
+        QMultiHash<QDate, CalendarEvents::EventData> events; // DataReady
+    };
+
+    // What a loaded view changes compared with what Plasma has been shown.
+    struct ViewDiff
+    {
+        QStringList removed;
+        QMultiHash<QDate, CalendarEvents::EventData> additions;
+        QList<CalendarEvents::EventData> changed;
+        qsizetype unchanged = 0;
+    };
+
     // The user-visible settings the view depends on. They are read on the main
     // thread, because KConfig is not meant for worker threads, and handed to
     // the load.
@@ -89,7 +137,6 @@ private:
     {
         LoadKind kind = LoadKind::Reconcile;
         QString reason;
-        bool republishUnchanged = true;
         QDate startDate;
         QDate endDate;
         ViewConfig config;
@@ -111,7 +158,10 @@ private:
         QSet<QString> staleCalendarIds;
         bool showStaleEvents = true;
         QMultiHash<QDate, CalendarEvents::EventData> events;
-        QSet<QString> eventUids;
+        // The UID and a fingerprint of the content of every visible event. The
+        // worker computes it, so that the main thread can tell which events
+        // changed with a lookup per event instead of a comparison of content.
+        QHash<QString, quint64> eventHashes;
         qint64 snapshotReadNs = 0;
         qint64 selectionNs = 0;
         qint64 conversionNs = 0;
@@ -126,7 +176,6 @@ private:
         bool publish = false;
         bool selection = false;
         bool reconcile = false;
-        bool republishUnchanged = false;
         QString publishReason;
         QString reconcileReason;
         bool any() const { return publish || selection || reconcile; }
@@ -137,14 +186,13 @@ private:
     // not stall the shell; the result is applied by the apply* functions below.
     void publishCurrentRange(const QString &source);
     void applyCalendarSelectionChanges();
-    // republishUnchanged re-emits eventModified for every event that stays visible.
-    // Recovery needs that, because it cannot know what changed; a calendar-state
-    // change only adds or removes events and does not.
-    void reconcileFromSnapshot(const QString &reason, bool republishUnchanged = true);
+    // Catches up with the cache. Only what differs from what Plasma has been
+    // shown is emitted: events that were added, removed or changed.
+    void reconcileFromSnapshot(const QString &reason);
 
     static ViewConfig readViewConfig();
     static LoadedView loadView(const LoadRequest &request, const std::atomic_bool &stopping);
-    void requestLoad(LoadKind kind, const QString &reason, bool republishUnchanged);
+    void requestLoad(LoadKind kind, const QString &reason);
     bool startPendingLoad();
     void startLoad(const LoadRequest &request);
     void onLoadFinished(const LoadedView &view);
@@ -176,6 +224,28 @@ private:
     void logSignalEmissionTimings(const QString &source,
                                   const SignalEmissionTimings &timings) const;
 
+    static ViewDiff diffAgainst(const QHash<QString, quint64> &published, const LoadedView &view);
+    // Queueing and delivering signals. A batch groups the signals of one
+    // update for the statistics logged when its last signal has been delivered.
+    std::shared_ptr<EmissionBatch> beginBatch(const QString &source);
+    void enqueueRemoved(const std::shared_ptr<EmissionBatch> &batch, const QString &uid);
+    void enqueueModified(const std::shared_ptr<EmissionBatch> &batch, const CalendarEvents::EventData &event);
+    void enqueueDataReady(const std::shared_ptr<EmissionBatch> &batch,
+                          const QMultiHash<QDate, CalendarEvents::EventData> &events);
+    // New events: dataReady() inserts them in chunks, then eventModified()
+    // makes Plasma refresh the agenda of their dates. For many events one
+    // notification per start date does that as well as one per event.
+    void enqueueAdditions(const std::shared_ptr<EmissionBatch> &batch,
+                          const QMultiHash<QDate, CalendarEvents::EventData> &additions);
+    void enqueueDiff(const std::shared_ptr<EmissionBatch> &batch, const ViewDiff &diff);
+    void endBatch(const std::shared_ptr<EmissionBatch> &batch);
+    void drainEmissions();
+    void scheduleEmissionSlice();
+    void runEmissionTask(const EmissionTask &task);
+    void finishBatch(const std::shared_ptr<EmissionBatch> &batch);
+    // Drops the signals still waiting, because what they describe is being replaced.
+    void clearEmissionQueue(const QString &reason);
+
     QDate m_startDate;
     QDate m_endDate;
     QElapsedTimer m_dateRangeRequestClock;
@@ -187,10 +257,12 @@ private:
     bool m_hasPreviousDateRangeRequest = false;
     QSet<QString> m_selectedCalendarIds;
     QSet<QString> m_staleCalendarIds;
-    // Keep only the UIDs currently published to Plasma, not a second copy of
-    // EventData. This small index allows an authoritative snapshot/journal
-    // reconciliation after a missed D-Bus revision without duplicating events.
-    QSet<QString> m_publishedEventUids;
+    // Keep only a fingerprint of each event currently published to Plasma, not
+    // a second copy of EventData. This small index allows an authoritative
+    // snapshot/journal reconciliation after a missed D-Bus revision to tell
+    // which events were added, removed or changed, without duplicating events.
+    // It describes the view as it will be once the queued signals are delivered.
+    QHash<QString, quint64> m_publishedEventHashes;
     CacheFingerprintTracker m_cacheFingerprintTracker;
     QElapsedTimer m_cacheRetryClock;
     // Cache monitoring: file-system notifications make a missed announcement
@@ -208,6 +280,13 @@ private:
     bool m_loadInFlight = false;
     PendingLoad m_pendingLoad;
     QStringList m_deferredAnnouncements;
+
+    std::deque<EmissionTask> m_emissionQueue;
+    bool m_emissionScheduled = false;
+    bool m_draining = false;
+    int m_sliceBudgetMs = 12;
+    int m_sliceMaxTasks = 1 << 30;
+    bool m_sliceLimited = false;
     bool m_hasExplicitSelection = false;
     bool m_selectionInitialized = false;
     bool m_showStaleEvents = true;

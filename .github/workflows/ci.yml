@@ -20,8 +20,8 @@ jobs:
     name: Extension (Node.js)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: Syntax check
@@ -61,7 +61,7 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel git cmake ninja extra-cmake-modules python nodejs dbus \
             qt6-base qt6-declarative kcoreaddons kdeclarative kconfig plasma-workspace
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -71,24 +71,32 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: ctest --test-dir build --output-on-failure --parallel 2
 
-  # Builds the flake's package (which also builds the XPI) and evaluates the
-  # NixOS module and the rest of the flake. The NixOS module test boots virtual
-  # machines and has its own job below.
+  # Evaluates the flake, builds its package (which also builds the XPI) and runs
+  # the whole CTest suite against the Qt and KDE Frameworks of the pinned
+  # nixpkgs. The NixOS module test boots virtual machines and has its own job
+  # below.
   nix:
     name: Nix flake
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
       - name: Evaluate flake
         run: nix flake check --no-build
+      # `nix build` replaces the ./result symlink every time, so these steps do
+      # not use it: the package is built without a link, and the installed
+      # files are checked in the store path that the build prints.
       - name: Build package
-        run: nix build .#default --print-build-logs
+        run: nix build .#default --no-link --print-build-logs
+      - name: Run the test suite
+        run: nix build .#checks.x86_64-linux.tests --no-link --print-build-logs
       - name: Check installed files
         run: |
-          test -x result/bin/thunderbird-calendar-native-host
-          test -f result/share/thunderbird-plasma-calendar/thunderbird-plasma-calendar.xpi
-          test -f result/share/mozilla/native-messaging-hosts/org.kde.plasma.thunderbird_calendar.json
+          out=$(nix build .#default --no-link --print-out-paths)
+          echo "package: $out"
+          test -x "$out/bin/thunderbird-calendar-native-host"
+          test -f "$out/share/thunderbird-plasma-calendar/thunderbird-plasma-calendar.xpi"
+          test -f "$out/share/mozilla/native-messaging-hosts/org.kde.plasma.thunderbird_calendar.json"
 
   # Boots NixOS virtual machines with the module enabled and disabled, checks
   # what it installs, and runs the host's tests against the installed binary.
@@ -96,7 +104,7 @@ jobs:
     name: NixOS module (VM test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -107,4 +115,4 @@ jobs:
           extra_nix_config: |
             system-features = nixos-test benchmark big-parallel kvm
       - name: Run the NixOS module test
-        run: nix build .#checks.x86_64-linux.nixos-module --print-build-logs
+        run: nix build .#checks.x86_64-linux.nixos-module --no-link --print-build-logs
