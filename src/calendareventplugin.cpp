@@ -480,6 +480,13 @@ void ThunderbirdCalendarEventsPlugin::loadEventsForDateRange(const QDate &startD
     // clear they would put those events back, and the publication below would
     // then add them a second time.
     clearEmissionQueue(QStringLiteral("a new date-range request"));
+    // Plasma holds nothing now, whatever was published before. Forget it until
+    // the publication below arrives. Should that fail (the cache cannot be read
+    // just then), the retry then sends everything again; compared with a view
+    // that Plasma no longer holds, it would find nothing to send and leave the
+    // calendar empty.
+    m_publishedEventHashes.clear();
+    m_loadedRevision.clear();
     publishCurrentRange(QStringLiteral("date-range request #%1").arg(requestNumber));
 }
 
@@ -873,6 +880,17 @@ void ThunderbirdCalendarEventsPlugin::applyLoadedView(const LoadedView &view)
         qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: discarding a load for the range"
                 << view.request.startDate << "through" << view.request.endDate
                 << "because" << m_startDate << "through" << m_endDate << "was requested meanwhile";
+        return;
+    }
+
+    if (m_pendingLoad.publish) {
+        // Another date-range request arrived while this loaded. Plasma cleared
+        // its model for it, and the publication queued for it reads the newest
+        // state and delivers everything. Applying this result as well would
+        // deliver the events twice (a publication) or compare with a view that
+        // Plasma no longer holds (a reconciliation).
+        qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: discarding a load for" << view.request.reason
+                << "because a date-range publication is queued behind it";
         return;
     }
 
