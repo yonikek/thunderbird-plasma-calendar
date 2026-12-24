@@ -72,6 +72,17 @@ At most one load runs at a time:
 
 The provider waits for a running load when it is destroyed, so the worker never posts to a destroyed object.
 
+### Telling Plasma what changed
+
+The provider keeps one fingerprint for every event it has published, a 64-bit hash of the fields Plasma shows (UID, title, description, start, end, all-day flag and colour). The worker computes the same fingerprints for the view it loads, so the main thread finds what differs with a lookup per event: events that are new, events whose fingerprint differs, and events that are gone. Only those produce signals. A snapshot that the host rewrote with a few changes among thousands of events therefore costs a few signals. Earlier versions re-sent every event after such a rewrite, which kept the shell busy for tens of seconds with a large calendar.
+
+All signals go through one ordered queue and are delivered in slices of about 12 ms, between which the event loop can paint and handle input. The queue is first-in first-out, so Plasma sees the same signals in the same order as with immediate delivery, and an update that fits into one slice is delivered before the call that made it returns. Other details:
+
+- `dataReady()` delivers at most 100 events per call. Plasma's model adds what it is given to what it holds, so the number of calls does not matter.
+- New events need an `eventModified()` after `dataReady()` so that Plasma refreshes the agenda of their dates. For up to 200 new events each is notified. For more, one notification per start date does the same, because Plasma's model searches all its events for the UID on every notification.
+- A request for another date range drops the signals still waiting: Plasma has cleared its model, and the old events delivered after the clear would be added twice by the publication that follows.
+- The published view that later changes are compared with is the one Plasma will have once the queue has been delivered, so a change that arrives while signals are waiting is queued behind them.
+
 ### Cache monitoring
 
 D-Bus announcements are the fast path, but they can be lost, for example while the provider starts or reloads. The provider notices unannounced changes through file-system notifications on the cache directory (which sees `events.json` being replaced by a rename) and on `events.json` and the journal themselves (which are appended to or edited in place). A notification starts one check a second later, so a burst of journal writes costs one check and the announcement that normally follows a write has time to arrive. The check compares file sizes and modification times with the last reconciled state and reads the cache only if they differ.
