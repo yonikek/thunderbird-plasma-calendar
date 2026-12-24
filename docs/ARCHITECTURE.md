@@ -80,7 +80,7 @@ All signals go through one ordered queue and are delivered in slices of about 12
 
 - `dataReady()` delivers at most 100 events per call. Plasma's model adds what it is given to what it holds, so the number of calls does not matter.
 - New events need an `eventModified()` after `dataReady()` so that Plasma refreshes the agenda of their dates. For up to 200 new events each is notified. For more, one notification per start date does the same, because Plasma's model searches all its events for the UID on every notification.
-- A request for another date range drops the signals still waiting: Plasma has cleared its model, and the old events delivered after the clear would be added twice by the publication that follows.
+- A request for a date range drops the signals still waiting: Plasma has cleared its model, and the old events delivered after the clear would be added twice by the publication that follows. The same request also makes the provider forget what it had published, because Plasma holds nothing until the publication arrives. If that publication fails, the retry therefore sends everything again, and does not compare with a view that Plasma no longer has. For the same reason a load whose result is overtaken by a queued publication is discarded, so that two requests in quick succession deliver the events once.
 - The published view that later changes are compared with is the one Plasma will have once the queue has been delivered, so a change that arrives while signals are waiting is queued behind them.
 
 ### Cache monitoring
