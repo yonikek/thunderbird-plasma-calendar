@@ -10,7 +10,7 @@ Item {
     signal configurationChanged()
 
     implicitWidth: 460
-    implicitHeight: 470
+    implicitHeight: 590
 
     function saveConfig() {
         calendarModel.saveConfig()
@@ -53,6 +53,33 @@ Item {
                     wrapMode: Text.WordWrap
                     opacity: 0.75
                     text: qsTr("When enabled, events from a calendar that failed to refresh remain visible using its last synchronised data. Disable this to hide those potentially outdated events. This is enabled by default.")
+                }
+            }
+        }
+
+        GroupBox {
+            title: qsTr("Multi-day events")
+            Layout.fillWidth: true
+
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 4
+
+                CheckBox {
+                    Layout.fillWidth: true
+                    text: qsTr("Show on every day of the event")
+                    checked: calendarModel.showMultiDayEventsOnEveryDay
+                    onToggled: {
+                        calendarModel.showMultiDayEventsOnEveryDay = checked
+                        root.configurationChanged()
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    opacity: 0.75
+                    text: qsTr("When disabled, an event is listed only on its first day, and not at all if it began before the days shown. This is enabled by default.")
                 }
             }
         }

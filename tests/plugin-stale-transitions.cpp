@@ -26,6 +26,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QMap>
+#include <QMultiMap>
 #include <QMetaObject>
 #include <QSaveFile>
 #include <QSet>
@@ -295,6 +296,10 @@ struct Recorder {
     QStringList added;
     QStringList modified;
     QStringList removed;
+    // What Plasma's DaysModel would hold: every entry under its date. It adds
+    // entries on dataReady(), and changes or drops all entries of a UID on
+    // eventModified() and eventRemoved(); it never adds a date to a UID.
+    QMultiMap<QDate, CalendarEvents::EventData> shown;
 
     void clear()
     {
@@ -326,25 +331,36 @@ struct Fixture {
         warningsAboutInvalidSnapshot = 0;
         KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("ThunderbirdCalendarPlugin"));
         group.writeEntry(QStringLiteral("showStaleEvents"), showStaleEvents);
+        group.deleteEntry(QStringLiteral("showMultiDayEventsOnEveryDay"));
         group.sync();
         plugin = std::make_unique<ThunderbirdCalendarEventsPlugin>();
         plugin->setSynchronousLoading(synchronous);
         Recorder *rec = &recorder;
         QObject::connect(plugin.get(), &CalendarEvents::CalendarEventsPlugin::dataReady, plugin.get(),
                          [rec](const QMultiHash<QDate, CalendarEvents::EventData> &data) {
-                             for (const CalendarEvents::EventData &event : data) {
+                             for (auto it = data.cbegin(); it != data.cend(); ++it) {
+                                 const CalendarEvents::EventData &event = it.value();
                                  rec->titleByUid.insert(event.uid(), event.title());
                                  rec->added << event.title();
+                                 rec->shown.insert(it.key(), event);
                              }
                          });
         QObject::connect(plugin.get(), &CalendarEvents::CalendarEventsPlugin::eventModified, plugin.get(),
                          [rec](const CalendarEvents::EventData &event) {
                              rec->titleByUid.insert(event.uid(), event.title());
                              rec->modified << event.title();
+                             for (auto it = rec->shown.begin(); it != rec->shown.end(); ++it) {
+                                 if (it->uid() == event.uid()) {
+                                     *it = event;
+                                 }
+                             }
                          });
         QObject::connect(plugin.get(), &CalendarEvents::CalendarEventsPlugin::eventRemoved, plugin.get(),
                          [rec](const QString &uid) {
                              rec->removed << rec->titleByUid.value(uid, QStringLiteral("<unknown uid %1>").arg(uid));
+                             for (auto it = rec->shown.begin(); it != rec->shown.end();) {
+                                 it = it->uid() == uid ? rec->shown.erase(it) : std::next(it);
+                             }
                          });
     }
 
@@ -1119,12 +1135,186 @@ void aRepeatedRequestDuringALoadDeliversOnce()
     requireTitles(f.recorder.added, {"A1", "A2"}, "each event is delivered once, by the last publication");
 }
 
+// --- Multi-day events ----------------------------------------------------
+
+QJsonObject spanJson(const char *uid, const char *title, const char *start, const char *end, bool allDay)
+{
+    QJsonObject event = eventJson(uid, title);
+    event.insert(QStringLiteral("start"), QString::fromLatin1(start));
+    event.insert(QStringLiteral("end"), QString::fromLatin1(end));
+    event.insert(QStringLiteral("allDay"), allDay);
+    return event;
+}
+
+// Three days (DTEND is exclusive), two days across midnight, and one day.
+QJsonObject holiday(const char *end = "2026-11-13") { return spanJson("a:h:", "Holiday", "2026-11-10", end, true); }
+QJsonObject nightShift() { return spanJson("a:n:", "Night", "2026-11-18T22:00:00.000Z", "2026-11-19T02:00:00.000Z", false); }
+QJsonObject meeting() { return eventJson("a:m:", "Meeting"); } // 20 November
+
+QJsonObject oneCalendar(const QList<QJsonObject> &events)
+{
+    return snapshotJson({{QStringLiteral("a"), false, events}});
+}
+
+// "title@MM-dd" for every entry on screen.
+void requireShown(const Fixture &f, std::initializer_list<const char *> expected, const char *what)
+{
+    QStringList actual;
+    for (auto it = f.recorder.shown.cbegin(); it != f.recorder.shown.cend(); ++it) {
+        actual << it->title() + QLatin1Char('@') + it.key().toString(QStringLiteral("MM-dd"));
+    }
+    requireTitles(actual, expected, what);
+}
+
+void setEveryDay(bool everyDay)
+{
+    KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("ThunderbirdCalendarPlugin"));
+    group.writeEntry(QStringLiteral("showMultiDayEventsOnEveryDay"), everyDay);
+    group.sync();
+}
+
+void configurationChanged(Fixture &f)
+{
+    require(QMetaObject::invokeMethod(f.plugin.get(), "onConfigurationChanged", Qt::DirectConnection),
+            QStringLiteral("could not invoke onConfigurationChanged"));
+}
+
+void multiDayEventsAreShownOnEveryDay()
+{
+    Fixture f(true);
+    f.load(oneCalendar({holiday(), nightShift(), meeting()}));
+    requireShown(f, {"Holiday@11-10", "Holiday@11-11", "Holiday@11-12", "Night@11-18", "Night@11-19", "Meeting@11-20"},
+                 "every day of each event");
+    for (const CalendarEvents::EventData &event : std::as_const(f.recorder.shown)) {
+        require(event.isAllDay() == (event.title() == QStringLiteral("Holiday")),
+                QStringLiteral("only the all-day event is all day, on each of its days"));
+    }
+}
+
+void multiDayEventsCanBeShownOnTheFirstDayOnly()
+{
+    Fixture f(true);
+    setEveryDay(false);
+    f.load(oneCalendar({holiday(), nightShift(), meeting()}));
+    requireShown(f, {"Holiday@11-10", "Night@11-18", "Meeting@11-20"}, "first days only");
+    for (const CalendarEvents::EventData &event : std::as_const(f.recorder.shown)) {
+        require(!event.isAllDay(), QStringLiteral("a multi-day event entered once is not flagged all day"));
+    }
+}
+
+void multiDayEventsAreClippedToTheRequestedDates()
+{
+    // The fixture requests 1 November to 31 December.
+    const QJsonObject before = spanJson("a:b:", "Before", "2026-10-29", "2026-11-03", true);
+    const QJsonObject after = spanJson("a:z:", "After", "2026-12-30", "2027-01-05", true);
+    Fixture f(true);
+    f.load(oneCalendar({before, after}));
+    requireShown(f, {"Before@11-01", "Before@11-02", "After@12-30", "After@12-31"}, "clipped to the range");
+
+    // Entered once, an event that began earlier stays under its first day,
+    // which Plasma does not show.
+    Fixture once(true);
+    setEveryDay(false);
+    once.load(oneCalendar({before}));
+    requireShown(once, {"Before@10-29"}, "keyed by the first day");
+}
+
+void changingTheMultiDaySettingUpdatesTheView()
+{
+    Fixture f(true);
+    f.load(oneCalendar({holiday(), meeting()}));
+    f.recorder.clear();
+
+    setEveryDay(false);
+    configurationChanged(f);
+    requireShown(f, {"Holiday@11-10", "Meeting@11-20"}, "after switching the setting off");
+    requireTitles(f.recorder.removed, {"Holiday"}, "only the multi-day event is replaced");
+    require(!f.recorder.added.contains(QStringLiteral("Meeting")), QStringLiteral("a single-day event is left alone"));
+
+    f.recorder.clear();
+    setEveryDay(true);
+    configurationChanged(f);
+    requireShown(f, {"Holiday@11-10", "Holiday@11-11", "Holiday@11-12", "Meeting@11-20"}, "after switching it on again");
+
+    f.recorder.clear();
+    configurationChanged(f);
+    require(f.recorder.silent(), QStringLiteral("an unchanged setting sends nothing"));
+}
+
+void journalledChangesToMultiDayEvents()
+{
+    Fixture f(true);
+    f.load(oneCalendar({holiday(), meeting()}));
+    f.recorder.clear();
+    const QString a = QStringLiteral("a");
+
+    f.change({modifyDelta(a, holiday(), holiday("2026-11-15"))}, ids({}));
+    requireShown(f, {"Holiday@11-10", "Holiday@11-11", "Holiday@11-12", "Holiday@11-13", "Holiday@11-14", "Meeting@11-20"},
+                 "a longer event");
+
+    f.change({modifyDelta(a, holiday("2026-11-15"), holiday("2026-11-12"))}, ids({}));
+    requireShown(f, {"Holiday@11-10", "Holiday@11-11", "Meeting@11-20"}, "a shorter event");
+
+    f.recorder.clear();
+    QJsonObject renamed = holiday("2026-11-12");
+    renamed.insert(QStringLiteral("title"), QStringLiteral("Leave"));
+    f.change({modifyDelta(a, holiday("2026-11-12"), renamed)}, ids({}));
+    requireShown(f, {"Leave@11-10", "Leave@11-11", "Meeting@11-20"}, "a renamed event");
+    requireTitles(f.recorder.modified, {"Leave"}, "one notification changes every date");
+    require(f.recorder.added.isEmpty() && f.recorder.removed.isEmpty(), QStringLiteral("a rename is not a move"));
+
+    f.change({removeDelta(a, renamed)}, ids({}));
+    requireShown(f, {"Meeting@11-20"}, "a removed event");
+
+    f.recorder.clear();
+    f.change({addDelta(a, holiday())}, ids({}));
+    requireTitles(f.recorder.modified, {"Holiday"}, "one notification for an event added on three dates");
+    requireShown(f, {"Holiday@11-10", "Holiday@11-11", "Holiday@11-12", "Meeting@11-20"}, "an added event");
+    require(warningsAboutRecovery == 0, QStringLiteral("no recovery should be needed"));
+}
+
+void rewrittenSnapshotsUpdateMultiDayEvents()
+{
+    Fixture f(true);
+    f.load(oneCalendar({holiday(), meeting()}));
+    f.recorder.clear();
+
+    f.rewrite(oneCalendar({holiday("2026-11-14"), meeting()}), ids({}));
+    requireShown(f, {"Holiday@11-10", "Holiday@11-11", "Holiday@11-12", "Holiday@11-13", "Meeting@11-20"},
+                 "a longer event after a rewrite");
+
+    f.recorder.clear();
+    QJsonObject renamed = holiday("2026-11-14");
+    renamed.insert(QStringLiteral("title"), QStringLiteral("Leave"));
+    f.rewrite(oneCalendar({renamed, meeting()}), ids({}));
+    requireShown(f, {"Leave@11-10", "Leave@11-11", "Leave@11-12", "Leave@11-13", "Meeting@11-20"}, "a renamed event");
+    requireTitles(f.recorder.modified, {"Leave"}, "one notification for a change seen on four dates");
+}
+
+void bulkMultiDayAdditionsCoverEveryDate()
+{
+    // More events than the per-event limit, all on the same ten days.
+    QList<QJsonObject> events;
+    for (int i = 0; i < 250; ++i) {
+        events << spanJson(QByteArray("a:" + QByteArray::number(i) + ':').constData(), "Span",
+                           "2026-11-10", "2026-11-20", true);
+    }
+    Fixture f(true);
+    f.load(oneCalendar({}));
+    f.rewrite(oneCalendar(events), ids({}));
+    require(f.recorder.shown.size() == 2500, QStringLiteral("expected 2500 entries, saw %1").arg(f.recorder.shown.size()));
+    require(f.recorder.modified.size() == 1,
+            QStringLiteral("one notification covers all ten dates, saw %1").arg(f.recorder.modified.size()));
+}
+
 int main(int argc, char **argv)
 {
     // The provider locates its cache and configuration through the XDG
     // directories; point them at a private location before anything reads them.
     QTemporaryDir root;
     require(root.isValid(), QStringLiteral("could not create a temporary directory"));
+    // The multi-day tests compare dates of timed events.
+    qputenv("TZ", "UTC");
     qputenv("XDG_CACHE_HOME", (root.path() + QStringLiteral("/cache")).toLocal8Bit());
     qputenv("XDG_CONFIG_HOME", (root.path() + QStringLiteral("/config")).toLocal8Bit());
     qputenv("XDG_RUNTIME_DIR", root.path().toLocal8Bit());
@@ -1163,8 +1353,15 @@ int main(int argc, char **argv)
     slicedDeliveryKeepsTheOrder();
     aFailedPublicationIsRetriedInFull();
     aRepeatedRequestDuringALoadDeliversOnce();
+    multiDayEventsAreShownOnEveryDay();
+    multiDayEventsCanBeShownOnTheFirstDayOnly();
+    multiDayEventsAreClippedToTheRequestedDates();
+    changingTheMultiDaySettingUpdatesTheView();
+    journalledChangesToMultiDayEvents();
+    rewrittenSnapshotsUpdateMultiDayEvents();
+    bulkMultiDayAdditionsCoverEveryDate();
 
-    std::cout << "Plugin tests passed: stale and healthy transitions, journalled changes read without the snapshot, "
+    std::cout << "Plugin tests passed: multi-day events, stale and healthy transitions, journalled changes read without the snapshot, "
                  "announcements covering several records, lost announcements recovered by the poll, compaction before "
                  "notification processing, exact single-event modification notifications, unfollowable announcements, "
                  "invalid stale lists, recovery through the cache poll, untrustworthy or superseded cache files, loading "

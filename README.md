@@ -35,7 +35,7 @@ A Thunderbird add-on reads your calendars and reports changes to a small native-
 - Timed events with UTC or timezone-qualified values are exported as instants and displayed in the system's local timezone.
 - Floating iCalendar DATE-TIME values are interpreted in the system's local timezone. Ordinary floating times retain their wall-clock fields; a time inside a spring-forward gap is shifted forward by the size of the timezone transition, matching Thunderbird (including half-hour transitions). An ambiguous autumn time retains its displayed clock fields.
 - All-day events use date-only values and exclusive end dates.
-- Multi-day events are published once under their start date; they are not repeated on every date they span.
+- Multi-day events are shown on every day they span. A Calendar Events setting lists them on their first day only instead.
 - Event moves are represented as removal of the old date-specific identity and insertion of the new one.
 - Tasks are mapped to Plasma Todo items on a best-effort basis. Alarms, attendees, attachments and full recurrence metadata are not exposed to Plasma.
 
@@ -212,6 +212,7 @@ Settings save automatically. Numeric values are clamped to their supported range
 Right-click the Digital Clock and open **Configure Digital Clock → Calendar Events**.
 
 - **Failed calendar refreshes:** **Show the last synchronised events** is enabled by default. Disable it to hide events from calendars currently marked stale. This changes display only; it does not delete cached events.
+- **Multi-day events:** **Show on every day of the event** is enabled by default. Disable it to list an event only on its first day; an event that began before the days shown then does not appear.
 - **Thunderbird calendars:** select which Thunderbird calendars are displayed. Newly discovered calendars are not automatically selected.
 
 These settings are stored by Plasma, independently of Thunderbird's own calendar selection.
@@ -230,7 +231,7 @@ The cache directory is restricted to the user (0700), and the files are restrict
 
 Only one Thunderbird profile per Unix user can use the integration at a time, including across native, Flatpak and NixOS installations. Close the first Thunderbird instance completely before switching profiles. If another profile owns the lock, the second instance reports the conflict and retries synchronisation with bounded backoff.
 
-The cache is **not encrypted** and contains exported event data, including descriptions when enabled. Protect your user account and consider this before exporting sensitive calendars. Removing the cache while the host is running is not recommended; stop Thunderbird first.
+The cache is **not encrypted** and contains exported event data, including descriptions when enabled. Protect your user account and consider this before exporting sensitive calendars. If the cache is removed while the host is running, the host writes it again with the next change or refresh; to remove the exported data, stop Thunderbird first.
 
 ## Troubleshooting
 

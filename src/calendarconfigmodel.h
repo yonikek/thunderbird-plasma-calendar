@@ -11,6 +11,8 @@ class CalendarConfigModel : public QAbstractListModel
     QML_ELEMENT
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     Q_PROPERTY(bool showStaleEvents READ showStaleEvents WRITE setShowStaleEvents NOTIFY showStaleEventsChanged)
+    Q_PROPERTY(bool showMultiDayEventsOnEveryDay READ showMultiDayEventsOnEveryDay
+                   WRITE setShowMultiDayEventsOnEveryDay NOTIFY showMultiDayEventsOnEveryDayChanged)
 
 public:
     enum Roles {
@@ -26,6 +28,8 @@ public:
     QHash<int, QByteArray> roleNames() const override;
     bool showStaleEvents() const;
     void setShowStaleEvents(bool show);
+    bool showMultiDayEventsOnEveryDay() const;
+    void setShowMultiDayEventsOnEveryDay(bool show);
     Q_INVOKABLE void setEnabled(const QString &calendarId, bool enabled);
     Q_INVOKABLE void saveConfig();
     Q_INVOKABLE void reload();
@@ -33,13 +37,16 @@ public:
 Q_SIGNALS:
     void countChanged();
     void showStaleEventsChanged();
+    void showMultiDayEventsOnEveryDayChanged();
 
 private:
     struct Calendar {
         QString id;
         QString name;
         bool checked = true;
+        bool savedChecked = true;
     };
     QVector<Calendar> m_calendars;
     bool m_showStaleEvents = true;
+    bool m_showMultiDayEventsOnEveryDay = true;
 };
