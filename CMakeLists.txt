@@ -122,6 +122,12 @@ if(BUILD_TESTING)
     add_test(NAME thunderbird-calendar-config-model
         COMMAND thunderbird-calendar-config-model-test)
 
+    add_executable(thunderbird-calendar-plugin-version-test tests/plugin-version.cpp)
+    target_link_libraries(thunderbird-calendar-plugin-version-test PRIVATE Qt6::Core)
+    add_test(NAME thunderbird-calendar-plugin-version
+        COMMAND thunderbird-calendar-plugin-version-test
+                $<TARGET_FILE:thunderbirdcalendar> ${PROJECT_VERSION} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
     set_tests_properties(
         thunderbird-calendar-floating-time-london
         thunderbird-calendar-floating-time-new-york
@@ -133,6 +139,7 @@ if(BUILD_TESTING)
         thunderbird-calendar-journal-replay
         thunderbird-calendar-plugin-stale-transitions
         thunderbird-calendar-config-model
+        thunderbird-calendar-plugin-version
         PROPERTIES LABELS qt)
 
     # Extension tests (Node.js, no Thunderbird needed). Every tests/*.cjs file
