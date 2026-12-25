@@ -39,6 +39,7 @@ private:
         QString id;
         QString name;
         bool checked = true;
+        bool savedChecked = true;
     };
     QVector<Calendar> m_calendars;
     bool m_showStaleEvents = true;
