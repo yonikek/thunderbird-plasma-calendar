@@ -124,6 +124,7 @@ private:
         bool hasExplicitSelection = false;
         QSet<QString> configuredCalendars;
         bool showStaleEvents = true;
+        bool multiDayEveryDay = true;
     };
 
     enum class LoadKind {
@@ -157,6 +158,7 @@ private:
         bool hasExplicitSelection = false;
         QSet<QString> staleCalendarIds;
         bool showStaleEvents = true;
+        bool multiDayEveryDay = true;
         QMultiHash<QDate, CalendarEvents::EventData> events;
         // The UID and a fingerprint of the content of every visible event. The
         // worker computes it, so that the main thread can tell which events
@@ -234,7 +236,7 @@ private:
                           const QMultiHash<QDate, CalendarEvents::EventData> &events);
     // New events: dataReady() inserts them in chunks, then eventModified()
     // makes Plasma refresh the agenda of their dates. For many events one
-    // notification per start date does that as well as one per event.
+    // notification per date does that as well as one per event.
     void enqueueAdditions(const std::shared_ptr<EmissionBatch> &batch,
                           const QMultiHash<QDate, CalendarEvents::EventData> &additions);
     void enqueueDiff(const std::shared_ptr<EmissionBatch> &batch, const ViewDiff &diff);
@@ -290,5 +292,6 @@ private:
     bool m_hasExplicitSelection = false;
     bool m_selectionInitialized = false;
     bool m_showStaleEvents = true;
+    bool m_multiDayEveryDay = true;
     QString m_loadedRevision;
 };

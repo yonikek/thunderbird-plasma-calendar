@@ -95,7 +95,7 @@ def main() -> int:
     plugin_group = re.search(r'ConfigGroupName\s*=\s*"([^"]+)"', plugin_cpp)
     check(plugin_group is not None and model_groups == {plugin_group.group(1)},
           f"the settings page writes group {sorted(model_groups)}, the provider reads {plugin_group and plugin_group.group(1)}")
-    for key in ("calendars", "showStaleEvents"):
+    for key in ("calendars", "showStaleEvents", "showMultiDayEventsOnEveryDay"):
         check(f'QStringLiteral("{key}")' in model_cpp and f'QStringLiteral("{key}")' in plugin_cpp,
               f"the configuration key '{key}' must be used by both the settings page and the provider")
 

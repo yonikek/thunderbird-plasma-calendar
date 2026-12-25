@@ -100,8 +100,8 @@ quint64 eventFingerprint(const CalendarEvents::EventData &event)
         event.eventColor()));
 }
 
-// The UID and fingerprint of every event of a view. A multi-day event is in
-// the view once, so every UID occurs once.
+// The UID and fingerprint of every event of a view. A multi-day event can be in
+// the view under several dates, with the same UID and content under each.
 QHash<QString, quint64> eventHashes(const QMultiHash<QDate, CalendarEvents::EventData> &events)
 {
     QHash<QString, quint64> result;
@@ -177,19 +177,31 @@ bool eventOverlapsRange(const QDateTime &start, const QDateTime &end, bool allDa
     return last >= rangeStart && first <= rangeEnd;
 }
 
-// Plasma may process eventRemoved() asynchronously/batched. Give every
-// displayed start-date incarnation its own UID, so a queued removal for the
-// previous day can never remove the newly inserted event after it moves.
-QString plasmaEventUid(const QString &sourceUid, const QDate &startDay)
+// The first and last calendar day an event occupies.
+struct EventDays {
+    QDate first;
+    QDate last;
+};
+
+// The UID names the dates the event is published under. Plasma's model can
+// update or remove the entries of a UID but cannot add dates to it, so an event
+// whose dates change must get a new UID: it is then removed and added again.
+// This also means a queued removal of the old dates can never remove the newly
+// inserted event.
+QString plasmaEventUid(const QString &sourceUid, const EventDays &days, bool multiDayEveryDay)
 {
-    return QStringLiteral("thunderbird-calendar:")
+    QString uid = QStringLiteral("thunderbird-calendar:")
         + QString::number(sourceUid.size())
         + QLatin1Char(':') + sourceUid
-        + QLatin1Char(':') + startDay.toString(Qt::ISODate);
+        + QLatin1Char(':') + days.first.toString(Qt::ISODate);
+    if (multiDayEveryDay && days.last != days.first) {
+        uid += QLatin1Char(':') + days.last.toString(Qt::ISODate);
+    }
+    return uid;
 }
 
-bool toEventData(const QJsonObject &source, const QString &calendarColor,
-                 CalendarEvents::EventData *event, QDate *startDay = nullptr)
+bool toEventData(const QJsonObject &source, const QString &calendarColor, bool multiDayEveryDay,
+                 CalendarEvents::EventData *event, EventDays *days)
 {
     const bool allDay = source.value(QStringLiteral("allDay")).toBool(false);
     const QDateTime start = ThunderbirdCalendar::parseDateTime(
@@ -202,30 +214,27 @@ bool toEventData(const QJsonObject &source, const QString &calendarColor,
         return false;
     }
 
-    const QDate firstDay = start.date();
-    const QDate lastDay = lastDayOf(start, end, allDay);
+    *days = {start.date(), lastDayOf(start, end, allDay)};
 
     const QString sourceUid = source.value(QStringLiteral("uid")).toString();
     if (sourceUid.isEmpty()) {
         return false;
     }
-    event->setUid(plasmaEventUid(sourceUid, firstDay));
+    event->setUid(plasmaEventUid(sourceUid, *days, multiDayEveryDay));
     event->setTitle(source.value(QStringLiteral("title")).toString());
     event->setDescription(source.value(QStringLiteral("description")).toString());
     event->setStartDateTime(start);
     event->setEndDateTime(end);
-    // Plasma's EventData documentation says isAllDay is for single-day events.
-    // Multi-day events keep the default false value and are entered only once
-    // under their actual start date (see eventsForCalendars()).
-    event->setIsAllDay(allDay && firstDay == lastDay);
+    // Plasma's EventData documentation says isAllDay is for single-day events,
+    // which is kept to when a multi-day event is entered once. Entered under
+    // every date, it is all day on each of them; without the flag the agenda
+    // would show midnight as its time on the first and last day.
+    event->setIsAllDay(allDay && (multiDayEveryDay || days->first == days->last));
     event->setEventColor(source.value(QStringLiteral("color")).toString(calendarColor));
     const QString type = source.value(QStringLiteral("kind")).toString();
     event->setEventType(type == QStringLiteral("todo")
                             ? CalendarEvents::EventData::Todo
                             : CalendarEvents::EventData::Event);
-    if (startDay) {
-        *startDay = firstDay;
-    }
     return true;
 }
 
@@ -297,11 +306,32 @@ QString revisionForSnapshot(const QJsonObject &snapshot)
     return snapshot.value(QStringLiteral("contentRevision")).toString();
 }
 
+// Enters an event under its dates. The documentation of
+// CalendarEventsPlugin::dataReady() asks for a multi-day event to be inserted
+// once, under its start date, but Plasma's DaysModel does not carry it over to
+// the following days: it stores an event only under the date it is keyed by,
+// and only if that date is visible. Plasma's holiday provider and KDE PIM's
+// therefore insert it under every date, which is the default here too.
+void insertUnderDays(QMultiHash<QDate, CalendarEvents::EventData> *events,
+                     const CalendarEvents::EventData &event, const EventDays &days,
+                     const QDate &rangeStart, const QDate &rangeEnd, bool multiDayEveryDay)
+{
+    if (!multiDayEveryDay) {
+        events->insert(days.first, event);
+        return;
+    }
+    const QDate last = std::min(days.last, rangeEnd);
+    for (QDate day = std::max(days.first, rangeStart); day <= last; day = day.addDays(1)) {
+        events->insert(day, event);
+    }
+}
+
 QMultiHash<QDate, CalendarEvents::EventData> eventsForCalendars(
     const QJsonArray &calendars,
     const QSet<QString> &selected,
     const QDate &rangeStart,
     const QDate &rangeEnd,
+    bool multiDayEveryDay,
     const QSet<QString> *onlyCalendarIds = nullptr,
     bool showStale = true)
 {
@@ -318,17 +348,15 @@ QMultiHash<QDate, CalendarEvents::EventData> eventsForCalendars(
         const QJsonArray events = calendar.value(QStringLiteral("events")).toArray();
         for (const QJsonValue &eventValue : events) {
             CalendarEvents::EventData event;
-            QDate startDay;
+            EventDays days;
             const QJsonObject source = eventValue.toObject();
-            if (!toEventData(source, calendarColor, &event, &startDay)
+            if (!toEventData(source, calendarColor, multiDayEveryDay, &event, &days)
                 || !eventOverlapsRange(event.startDateTime(), event.endDateTime(),
                                        source.value(QStringLiteral("allDay")).toBool(false),
                                        rangeStart, rangeEnd)) {
                 continue;
             }
-            // CalendarEvents::CalendarEventsPlugin explicitly requires a
-            // multi-day event to be inserted once, keyed by its start date.
-            result.insert(startDay, event);
+            insertUnderDays(&result, event, days, rangeStart, rangeEnd, multiDayEveryDay);
         }
     }
     return result;
@@ -697,6 +725,7 @@ ThunderbirdCalendarEventsPlugin::ViewConfig ThunderbirdCalendarEventsPlugin::rea
         }
     }
     config.showStaleEvents = group.readEntry(QStringLiteral("showStaleEvents"), true);
+    config.multiDayEveryDay = group.readEntry(QStringLiteral("showMultiDayEventsOnEveryDay"), true);
     return config;
 }
 
@@ -741,11 +770,12 @@ ThunderbirdCalendarEventsPlugin::LoadedView ThunderbirdCalendarEventsPlugin::loa
                                             request.config.configuredCalendars, calendars);
     view.staleCalendarIds = staleCalendarIds(calendars);
     view.showStaleEvents = request.config.showStaleEvents;
+    view.multiDayEveryDay = request.config.multiDayEveryDay;
     view.selectionNs = stage.nsecsElapsed();
 
     stage.start();
-    view.events = eventsForCalendars(calendars, view.selectedCalendarIds, request.startDate,
-                                     request.endDate, nullptr, view.showStaleEvents);
+    view.events = eventsForCalendars(calendars, view.selectedCalendarIds, request.startDate, request.endDate,
+                                     view.multiDayEveryDay, nullptr, view.showStaleEvents);
     view.conversionNs = stage.nsecsElapsed();
 
     stage.start();
@@ -924,13 +954,14 @@ void ThunderbirdCalendarEventsPlugin::applyPublishedView(const LoadedView &view)
     m_hasExplicitSelection = view.hasExplicitSelection;
     m_staleCalendarIds = view.staleCalendarIds;
     m_showStaleEvents = view.showStaleEvents;
+    m_multiDayEveryDay = view.multiDayEveryDay;
     m_selectionInitialized = true;
     m_loadedRevision = view.revision;
     m_publishedEventHashes = view.eventHashes;
     m_cacheFingerprintTracker.markReconciled(view.fingerprint);
 
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: date-range publication preparation for" << source
-            << "events" << view.events.size()
+            << "events" << view.eventHashes.size()
             << "revision" << m_loadedRevision;
 
     // Plasma asked for the events of this range, so all of them are published
@@ -944,7 +975,7 @@ void ThunderbirdCalendarEventsPlugin::applyPublishedView(const LoadedView &view)
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: published date range for" << source
             << m_startDate << "through" << m_endDate
             << "calendars" << view.calendarCount << "stale calendars" << m_staleCalendarIds.size()
-            << "show stale" << m_showStaleEvents << "events" << view.events.size()
+            << "show stale" << m_showStaleEvents << "events" << view.eventHashes.size()
             << "revision" << m_loadedRevision;
 }
 
@@ -964,6 +995,7 @@ void ThunderbirdCalendarEventsPlugin::applySelectionView(const LoadedView &view)
     m_selectedCalendarIds = view.selectedCalendarIds;
     m_staleCalendarIds = view.staleCalendarIds;
     m_showStaleEvents = view.showStaleEvents;
+    m_multiDayEveryDay = view.multiDayEveryDay;
     m_hasExplicitSelection = view.hasExplicitSelection;
     m_selectionInitialized = true;
     m_loadedRevision = view.revision;
@@ -973,7 +1005,7 @@ void ThunderbirdCalendarEventsPlugin::applySelectionView(const LoadedView &view)
     qCDebug(TBCalPlasma) << "Thunderbird Calendar [Plasma]: applied calendar configuration; selected calendars"
             << m_selectedCalendarIds.size() << "stale calendars" << m_staleCalendarIds.size()
             << "show stale" << m_showStaleEvents << "visible events" << view.eventHashes.size()
-            << "removed" << diff.removed.size() << "added" << diff.additions.size()
+            << "removed" << diff.removed.size() << "added date entries" << diff.additions.size()
             << "changed" << diff.changed.size() << "unchanged" << diff.unchanged;
 
     const std::shared_ptr<EmissionBatch> batch = beginBatch(QStringLiteral("calendar configuration change"));
@@ -1000,6 +1032,7 @@ void ThunderbirdCalendarEventsPlugin::applyReconciledView(const LoadedView &view
     }
 
     const bool viewConfigurationChanged = !m_selectionInitialized
+        || view.multiDayEveryDay != m_multiDayEveryDay
         || calendarViewConfigurationChanged(
             m_selectedCalendarIds, m_hasExplicitSelection, m_staleCalendarIds, m_showStaleEvents,
             view.selectedCalendarIds, view.hasExplicitSelection, view.staleCalendarIds, view.showStaleEvents);
@@ -1022,6 +1055,7 @@ void ThunderbirdCalendarEventsPlugin::applyReconciledView(const LoadedView &view
     m_selectedCalendarIds = view.selectedCalendarIds;
     m_staleCalendarIds = view.staleCalendarIds;
     m_showStaleEvents = view.showStaleEvents;
+    m_multiDayEveryDay = view.multiDayEveryDay;
     m_hasExplicitSelection = view.hasExplicitSelection;
     m_selectionInitialized = true;
     m_publishedEventHashes = view.eventHashes;
@@ -1039,7 +1073,7 @@ void ThunderbirdCalendarEventsPlugin::applyReconciledView(const LoadedView &view
             << "previous visible events" << previousPublishedEventCount
             << "visible events" << view.eventHashes.size()
             << "removed" << diff.removed.size()
-            << "added" << diff.additions.size()
+            << "added date entries" << diff.additions.size()
             << "changed" << diff.changed.size()
             << "unchanged, not re-sent" << diff.unchanged;
 }
@@ -1053,12 +1087,21 @@ ThunderbirdCalendarEventsPlugin::ViewDiff ThunderbirdCalendarEventsPlugin::diffA
             diff.removed.append(it.key());
         }
     }
+    // An event can be in the view under several dates. All of them are needed
+    // to add it, but one notification changes every entry of a UID.
+    QSet<QString> compared;
     for (auto it = view.events.cbegin(); it != view.events.cend(); ++it) {
         const QString uid = it.value().uid();
         const auto old = published.constFind(uid);
         if (old == published.cend()) {
             diff.additions.insert(it.key(), it.value());
-        } else if (old.value() != view.eventHashes.value(uid)) {
+            continue;
+        }
+        if (compared.contains(uid)) {
+            continue;
+        }
+        compared.insert(uid);
+        if (old.value() != view.eventHashes.value(uid)) {
             diff.changed.append(it.value());
         } else {
             ++diff.unchanged;
@@ -1164,20 +1207,25 @@ void ThunderbirdCalendarEventsPlugin::enqueueAdditions(const std::shared_ptr<Emi
     // implementation.
     //
     // What invalidates the agenda is the date, not the event, and the model
-    // searches all its events for the UID on every notification. For many
-    // additions, one notification per start date therefore does the same work.
-    if (additions.size() <= BulkAdditionThreshold) {
-        for (auto it = additions.cbegin(); it != additions.cend(); ++it) {
-            enqueueModified(batch, it.value());
-        }
-        return;
-    }
-    QSet<QDate> notified;
+    // searches all its events for the UID on every notification, then
+    // announces every date it found it under. One notification per event is
+    // therefore enough, and for many additions one per date not yet covered.
+    QMultiHash<QString, QDate> dates;
     for (auto it = additions.cbegin(); it != additions.cend(); ++it) {
-        if (!notified.contains(it.key())) {
-            notified.insert(it.key());
-            enqueueModified(batch, it.value());
+        dates.insert(it.value().uid(), it.key());
+    }
+    const bool fewEvents = dates.uniqueKeys().size() <= BulkAdditionThreshold;
+    QSet<QString> notifiedUids;
+    QSet<QDate> coveredDates;
+    for (auto it = additions.cbegin(); it != additions.cend(); ++it) {
+        const QString uid = it.value().uid();
+        if (notifiedUids.contains(uid) || (!fewEvents && coveredDates.contains(it.key()))) {
+            continue;
         }
+        notifiedUids.insert(uid);
+        const QList<QDate> announced = dates.values(uid);
+        coveredDates.unite(QSet<QDate>(announced.cbegin(), announced.cend()));
+        enqueueModified(batch, it.value());
     }
 }
 
@@ -1331,10 +1379,12 @@ void ThunderbirdCalendarEventsPlugin::applyDeltasToView(const QJsonArray &deltas
     QMultiHash<QDate, CalendarEvents::EventData> additions;
     const std::shared_ptr<EmissionBatch> batch = beginBatch(origin);
 
+    // The deltas are applied to the view as it was published, so with its
+    // multi-day setting.
     auto makeVisibleEvent = [this](const QJsonObject &source, CalendarEvents::EventData *event,
-                                   QDate *startDay) {
+                                   EventDays *days) {
         const QString calendarColor = source.value(QStringLiteral("color")).toString();
-        if (!toEventData(source, calendarColor, event, startDay)) {
+        if (!toEventData(source, calendarColor, m_multiDayEveryDay, event, days)) {
             return false;
         }
         return eventOverlapsRange(event->startDateTime(), event->endDateTime(),
@@ -1353,8 +1403,11 @@ void ThunderbirdCalendarEventsPlugin::applyDeltasToView(const QJsonArray &deltas
 
         const QJsonObject source = delta.value(QStringLiteral("event")).toObject();
         CalendarEvents::EventData event;
-        QDate startDay;
-        const bool newVisible = selected && makeVisibleEvent(source, &event, &startDay);
+        EventDays days;
+        const bool newVisible = selected && makeVisibleEvent(source, &event, &days);
+        const auto addEvent = [&] {
+            insertUnderDays(&additions, event, days, m_startDate, m_endDate, m_multiDayEveryDay);
+        };
 
         if (operation == QStringLiteral("add")) {
             if (newVisible) {
@@ -1366,7 +1419,7 @@ void ThunderbirdCalendarEventsPlugin::applyDeltasToView(const QJsonArray &deltas
                     enqueueModified(batch, event);
                 } else {
                     m_publishedEventHashes.insert(event.uid(), fingerprint);
-                    additions.insert(startDay, event);
+                    addEvent();
                 }
             }
             continue;
@@ -1385,16 +1438,17 @@ void ThunderbirdCalendarEventsPlugin::applyDeltasToView(const QJsonArray &deltas
 
         const QJsonObject previousSource = delta.value(QStringLiteral("previous")).toObject();
         CalendarEvents::EventData previousEvent;
+        EventDays previousDays;
         const bool previousVisible = selected
-            && makeVisibleEvent(previousSource, &previousEvent, nullptr);
+            && makeVisibleEvent(previousSource, &previousEvent, &previousDays);
         const bool previousWasPublished = previousVisible
             && m_publishedEventHashes.contains(previousEvent.uid());
         const quint64 fingerprint = newVisible ? eventFingerprint(event) : 0;
 
         if (previousVisible && newVisible) {
             if (previousEvent.uid() != event.uid()) {
-                // A move changes the date-scoped Plasma UID. Remove the old
-                // incarnation, then add the new one under its destination date.
+                // A move, or a change of length, changes the date-scoped Plasma
+                // UID. Remove the old incarnation, then add the new one.
                 if (previousWasPublished) {
                     m_publishedEventHashes.remove(previousEvent.uid());
                     enqueueRemoved(batch, previousEvent.uid());
@@ -1404,14 +1458,14 @@ void ThunderbirdCalendarEventsPlugin::applyDeltasToView(const QJsonArray &deltas
                     enqueueModified(batch, event);
                 } else {
                     m_publishedEventHashes.insert(event.uid(), fingerprint);
-                    additions.insert(startDay, event);
+                    addEvent();
                 }
             } else if (previousWasPublished) {
                 m_publishedEventHashes.insert(event.uid(), fingerprint);
                 enqueueModified(batch, event);
             } else {
                 m_publishedEventHashes.insert(event.uid(), fingerprint);
-                additions.insert(startDay, event);
+                addEvent();
             }
         } else if (previousVisible) {
             if (previousWasPublished) {
@@ -1424,7 +1478,7 @@ void ThunderbirdCalendarEventsPlugin::applyDeltasToView(const QJsonArray &deltas
                 enqueueModified(batch, event);
             } else {
                 m_publishedEventHashes.insert(event.uid(), fingerprint);
-                additions.insert(startDay, event);
+                addEvent();
             }
         }
     }
