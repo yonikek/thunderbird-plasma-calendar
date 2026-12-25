@@ -56,6 +56,20 @@ void CalendarConfigModel::setShowStaleEvents(bool show)
     Q_EMIT showStaleEventsChanged();
 }
 
+bool CalendarConfigModel::showMultiDayEventsOnEveryDay() const
+{
+    return m_showMultiDayEventsOnEveryDay;
+}
+
+void CalendarConfigModel::setShowMultiDayEventsOnEveryDay(bool show)
+{
+    if (m_showMultiDayEventsOnEveryDay == show) {
+        return;
+    }
+    m_showMultiDayEventsOnEveryDay = show;
+    Q_EMIT showMultiDayEventsOnEveryDayChanged();
+}
+
 QVariant CalendarConfigModel::data(const QModelIndex &index, int role) const
 {
     if (!index.isValid() || index.row() < 0 || index.row() >= m_calendars.size()) {
@@ -115,6 +129,7 @@ void CalendarConfigModel::saveConfig()
         group.writeEntry(QStringLiteral("calendars"), selected);
     }
     group.writeEntry(QStringLiteral("showStaleEvents"), m_showStaleEvents);
+    group.writeEntry(QStringLiteral("showMultiDayEventsOnEveryDay"), m_showMultiDayEventsOnEveryDay);
     group.sync();
     notifyConfigurationChanged();
 }
@@ -128,6 +143,9 @@ void CalendarConfigModel::reload()
     const bool showStaleEvents = group.readEntry(QStringLiteral("showStaleEvents"), true);
     const bool staleSettingChanged = m_showStaleEvents != showStaleEvents;
     m_showStaleEvents = showStaleEvents;
+    const bool everyDay = group.readEntry(QStringLiteral("showMultiDayEventsOnEveryDay"), true);
+    const bool multiDaySettingChanged = m_showMultiDayEventsOnEveryDay != everyDay;
+    m_showMultiDayEventsOnEveryDay = everyDay;
     const bool explicitSelection = group.hasKey(QStringLiteral("calendars"));
     const QStringList selected = group.readEntry(QStringLiteral("calendars"), QStringList());
 
@@ -155,5 +173,8 @@ void CalendarConfigModel::reload()
     Q_EMIT countChanged();
     if (staleSettingChanged) {
         Q_EMIT showStaleEventsChanged();
+    }
+    if (multiDaySettingChanged) {
+        Q_EMIT showMultiDayEventsOnEveryDayChanged();
     }
 }

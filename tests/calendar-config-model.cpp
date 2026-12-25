@@ -168,6 +168,28 @@ void showStaleEventsNotifiesOnlyOnChange()
     require(changes == 1 && !model.showStaleEvents(), QStringLiteral("a change notifies once"));
 }
 
+void multiDaySettingIsSavedAndReloaded()
+{
+    reset();
+    CalendarConfigModel model;
+    require(model.showMultiDayEventsOnEveryDay(), QStringLiteral("multi-day events are on every day by default"));
+    int changes = 0;
+    QObject::connect(&model, &CalendarConfigModel::showMultiDayEventsOnEveryDayChanged, &model, [&] { ++changes; });
+    model.setShowMultiDayEventsOnEveryDay(true);
+    model.setShowMultiDayEventsOnEveryDay(false);
+    require(changes == 1, QStringLiteral("only a change notifies"));
+    model.saveConfig();
+    require(!configGroup().readEntry(QStringLiteral("showMultiDayEventsOnEveryDay"), true),
+            QStringLiteral("the multi-day setting is saved"));
+    require(!CalendarConfigModel().showMultiDayEventsOnEveryDay(), QStringLiteral("a new model reads it back"));
+
+    KConfigGroup group = configGroup();
+    group.writeEntry(QStringLiteral("showMultiDayEventsOnEveryDay"), true);
+    group.sync();
+    model.reload();
+    require(model.showMultiDayEventsOnEveryDay() && changes == 2, QStringLiteral("reload reports a changed setting"));
+}
+
 void saveConfigWritesTheSelectionAndRoundTrips()
 {
     reset();
@@ -335,6 +357,7 @@ int main(int argc, char **argv)
     aSavedSelectionAppliesAsSaved();
     setEnabledChangesOneCalendarAndNotifies();
     showStaleEventsNotifiesOnlyOnChange();
+    multiDaySettingIsSavedAndReloaded();
     saveConfigWritesTheSelectionAndRoundTrips();
     savingWithoutACalendarChangeKeepsTheSelectionAsItIs();
     reloadFollowsTheCacheAndTheSettings();
