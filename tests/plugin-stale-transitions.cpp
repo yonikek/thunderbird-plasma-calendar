@@ -27,6 +27,7 @@
 #include <QList>
 #include <QMap>
 #include <QMetaObject>
+#include <QSaveFile>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -152,6 +153,20 @@ QJsonObject snapshotJson(const QList<Calendar> &calendars)
 
 // Writes the snapshot the provider reads, with the revision metadata that the
 // native host writes, and returns its revision.
+// The host creates the cache files by writing a temporary file and renaming it
+// over the target, so that a reader sees the old file or the new one, never an
+// empty or half-written one. The tests do the same, because the provider's
+// worker thread reads these files at any moment: a test that creates them in
+// place (open with truncation, then write) sometimes lets the worker see an
+// empty journal, which is invalid, and then fails at random.
+void writeFileAtomically(const QString &path, const QByteArray &contents)
+{
+    QSaveFile file(path);
+    require(file.open(QIODevice::WriteOnly), QStringLiteral("could not write a test file"));
+    file.write(contents);
+    require(file.commit(), QStringLiteral("could not commit a test file"));
+}
+
 QString writeSnapshot(QJsonObject snapshot)
 {
     const QString revision = ThunderbirdCalendar::snapshotContentRevision(snapshot);
@@ -159,9 +174,7 @@ QString writeSnapshot(QJsonObject snapshot)
     snapshot.insert(QStringLiteral("snapshotDigest"), revision);
     snapshot.insert(QStringLiteral("revisionCheckpoint"), ThunderbirdCalendar::snapshotRevisionCheckpoint(revision, revision));
     QDir().mkpath(cacheDirectory);
-    QFile file(cacheDirectory + QStringLiteral("/events.json"));
-    require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), QStringLiteral("could not write the test snapshot"));
-    file.write(QJsonDocument(snapshot).toJson(QJsonDocument::Compact));
+    writeFileAtomically(cacheDirectory + QStringLiteral("/events.json"), QJsonDocument(snapshot).toJson(QJsonDocument::Compact));
     return revision;
 }
 
@@ -231,11 +244,11 @@ QString journalPath()
 void writeJournalHeader(const QString &baseRevision)
 {
     QDir().mkpath(cacheDirectory);
-    QFile file(journalPath());
-    require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), QStringLiteral("could not write the journal"));
-    file.write(QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("header")},
-                                         {QStringLiteral("baseRevision"), baseRevision}})
-                   .toJson(QJsonDocument::Compact) + '\n');
+    writeFileAtomically(journalPath(),
+                        QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("header")},
+                                                  {QStringLiteral("baseRevision"), baseRevision}})
+                                .toJson(QJsonDocument::Compact)
+                            + '\n');
 }
 
 // Appends a record that continues previousRevision; returns its revision.
@@ -1069,6 +1082,43 @@ void slicedDeliveryKeepsTheOrder()
             QStringLiteral("expected %1 but saw %2").arg(expected.join(QLatin1Char(',')), order.join(QLatin1Char(','))));
 }
 
+// 27. Plasma clears its model when it asks for a range again. If the
+//     publication that answers fails (the cache cannot be read just then), the
+//     retry must send everything again; compared with the view that Plasma held
+//     before it cleared its model, it would find nothing to send.
+void aFailedPublicationIsRetriedInFull()
+{
+    Fixture f(false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}}}));
+    requireTitles(f.recorder.added, {"A1"}, "initial publication");
+    f.recorder.clear();
+
+    writeFileAtomically(cacheDirectory + QStringLiteral("/events.json"), "this is not json");
+    f.plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+    require(f.recorder.silent(), QStringLiteral("an unreadable cache publishes nothing"));
+
+    // The cache fingerprint is the size and the modification time in
+    // milliseconds, so the repaired snapshot must differ in size from the one
+    // that was reconciled before, or a very fast test could not tell them apart.
+    rewriteAndPoll(f, snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1")}},
+                                    {QStringLiteral("b"), false, {}}}));
+    requireTitles(f.recorder.added, {"A1"},
+                  "the retry delivers the event again, because Plasma cleared its model when it asked");
+    require(f.recorder.removed.isEmpty(), QStringLiteral("nothing is removed"));
+}
+
+// 28. Two requests for the same range while the first load runs: Plasma cleared
+//     its model for the second, so only the publication of the second may
+//     arrive. Delivering both would put every event into the model twice.
+void aRepeatedRequestDuringALoadDeliversOnce()
+{
+    Fixture f(false, false);
+    f.load(snapshotJson({{QStringLiteral("a"), false, {eventJson("a:1:", "A1"), eventJson("a:2:", "A2")}}}));
+    f.plugin->loadEventsForDateRange(QDate(2026, 11, 1), QDate(2026, 12, 31));
+    waitUntilIdle(*f.plugin);
+    requireTitles(f.recorder.added, {"A1", "A2"}, "each event is delivered once, by the last publication");
+}
+
 int main(int argc, char **argv)
 {
     // The provider locates its cache and configuration through the XDG
@@ -1111,6 +1161,8 @@ int main(int argc, char **argv)
     largeUpdateIsDeliveredInSlices();
     aNewRangeRequestDropsTheWaitingSignals();
     slicedDeliveryKeepsTheOrder();
+    aFailedPublicationIsRetriedInFull();
+    aRepeatedRequestDuringALoadDeliversOnce();
 
     std::cout << "Plugin tests passed: stale and healthy transitions, journalled changes read without the snapshot, "
                  "announcements covering several records, lost announcements recovered by the poll, compaction before "
@@ -1118,6 +1170,6 @@ int main(int argc, char **argv)
                  "invalid stale lists, recovery through the cache poll, untrustworthy or superseded cache files, loading "
                  "on a worker thread, announcements and range changes during a load, detection of unannounced changes by "
                  "file watches and by the poll timer, the snapshot size limit, reconciliation that sends only what "
-                 "changed, notification once per date for bulk additions, and delivery in ordered slices.\n";
+                 "changed, notification once per date for bulk additions, delivery in ordered slices, and the recovery of a failed or repeated publication.\n";
     return 0;
 }
