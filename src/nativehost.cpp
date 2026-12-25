@@ -543,7 +543,7 @@ bool appendJournalRecord(const QString &path,
     QElapsedTimer appendTimer;
     appendTimer.start();
     const QByteArray encodedPath = QFile::encodeName(path);
-    const int descriptor = ::open(encodedPath.constData(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    const int descriptor = ::open(encodedPath.constData(), O_WRONLY | O_APPEND | O_CLOEXEC);
     if (descriptor < 0) {
         *appendMs = appendTimer.nsecsElapsed() / 1000000.0;
         *error = QStringLiteral("could not open event journal '%1': %2")
@@ -808,6 +808,14 @@ bool ensureJournalReady(const QString &journalPath, const QString &currentRevisi
     return resetJournal(journalPath, currentRevision, error);
 }
 
+// Whether the files that hold the cached state are still on disk. Something
+// else (a user clearing ~/.cache, for instance) can delete them while the host
+// runs, and a record appended to a journal whose snapshot is gone is lost.
+bool cacheFilesIntact(const QString &cachePath, const QString &journalPath)
+{
+    return QFile::exists(cachePath) && (!journalReady || QFile::exists(journalPath));
+}
+
 // A calendar reported as stale with no events (for example a provider that was
 // still loading, or failed before anything could be read) must not erase events
 // that are already known. Keep the cached events for such a calendar; it stays
@@ -1063,15 +1071,15 @@ bool acceptSnapshot(const QJsonObject &message,
     // Include both sides of the full-snapshot equality check in the hash
     // measurement. The incoming and cached snapshots are each normalised and
     // hashed; omitting the cached side understated the cost of this path.
-    const bool cachedSnapshotFileExists = QFile::exists(cachePath);
+    const bool cacheIntact = cacheFilesIntact(cachePath, journalPath);
     QByteArray cachedDigest;
-    if (hasCachedSnapshot && cachedSnapshotFileExists) {
+    if (hasCachedSnapshot && cacheIntact) {
         phase.restart();
         cachedDigest = contentDigest(cachedSnapshot);
         timings->contentHashMs += phase.nsecsElapsed() / 1000000.0;
     }
 
-    if (hasCachedSnapshot && digest == cachedDigest && cachedSnapshotFileExists) {
+    if (hasCachedSnapshot && digest == cachedDigest && cacheIntact) {
         timings->unchanged = true;
         timings->revision = cachedSnapshot.value(QStringLiteral("contentRevision")).toString();
         if (timings->revision.isEmpty()) {
@@ -1113,7 +1121,7 @@ bool acceptSnapshot(const QJsonObject &message,
     // themselves (their number, names, colours, status) cannot be expressed as
     // event deltas and falls through to a full rewrite, as does a record that
     // cannot be journalled.
-    if (incrementalUpdate && !deltas.isEmpty()
+    if (incrementalUpdate && cacheIntact && !deltas.isEmpty()
         && calendarMetadata(cachedSnapshot) == calendarMetadata(snapshot)) {
         const QString journalRevision = cachedSnapshot.value(QStringLiteral("contentRevision")).toString();
         QString journalError;
@@ -1244,6 +1252,14 @@ bool acceptEventChanges(const QJsonObject &message,
         *errorCode = QStringLiteral("FULL_SNAPSHOT_REQUIRED");
         *error = QStringLiteral("the cached snapshot has no content revision; send a full calendar snapshot first");
         return false;
+    }
+    if (!cacheFilesIntact(cachePath, journalPath)) {
+        // Memory still holds everything that was acknowledged: write it back
+        // before journalling on top of it.
+        if (!compactJournal(cachePath, journalPath, cachedSnapshot, currentRevision, timings, error)) {
+            *errorCode = QStringLiteral("JOURNAL_WRITE_ERROR");
+            return false;
+        }
     }
     if (!ensureJournalReady(journalPath, currentRevision, error)) {
         *errorCode = QStringLiteral("JOURNAL_WRITE_ERROR");
