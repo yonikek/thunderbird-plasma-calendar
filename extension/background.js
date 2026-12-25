@@ -383,6 +383,12 @@ async function refreshCalendarCache() {
       enableDebugLogs: settings.enableDebugLogs,
       useCache
     });
+    // Tells the host what may be stored: it keeps the events of a calendar that
+    // could not be read, and must strip what is no longer exported from them.
+    snapshot.exportOptions = {
+      descriptions: settings.exportDescriptions,
+      locations: settings.exportLocations
+    };
     snapshotBuilt = true;
     const readFinished = performance.now();
     const delivery = await sendSnapshotAndWait(snapshot);

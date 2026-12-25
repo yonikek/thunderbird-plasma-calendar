@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Switching off description or location export removes them from the cache.
+
+That includes the events the host keeps for a calendar that could not be read,
+and the previous forms of events recorded in the journal.
+
+Usage: python3 tests/native-host-export-options.py /path/to/thunderbird-calendar-native-host
+"""
+from __future__ import annotations
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SECRETS = {"description": "SECRET-DESCRIPTION", "location": "SECRET-LOCATION"}
+
+
+def event(uid: str, with_fields: tuple[str, ...]) -> dict:
+    return {
+        "uid": uid, "title": uid,
+        **{field: (value if field in with_fields else "") for field, value in SECRETS.items()},
+        "start": "2026-11-21T09:00:00.000Z", "end": "2026-11-21T10:00:00.000Z",
+        "allDay": False, "kind": "event", "color": "#123456",
+    }
+
+
+def snapshot(events: list[dict], enabled: tuple[str, ...], **calendar) -> dict:
+    return {"type": "snapshot", "snapshot": {
+        "generatedAt": "2026-11-21T05:00:00.000Z",
+        "exportOptions": {"descriptions": "description" in enabled, "locations": "location" in enabled},
+        "calendars": [{"id": "a", "name": "a", "status": "ok", "events": events, **calendar}],
+    }}
+
+
+def run(binary: str, messages: list[dict]) -> str:
+    """Sends the messages to one host and returns everything it left on disk."""
+    frames = b""
+    for number, message in enumerate(messages):
+        payload = json.dumps(dict(message, requestId=str(number))).encode()
+        frames += struct.pack("<I", len(payload)) + payload
+    with tempfile.TemporaryDirectory(prefix="tb-calendar-export-options-test-") as directory:
+        env = os.environ.copy()
+        env["XDG_CACHE_HOME"] = f"{directory}/cache"
+        env["XDG_RUNTIME_DIR"] = f"{directory}/runtime"
+        os.mkdir(env["XDG_RUNTIME_DIR"], 0o700)
+        # Never reach the user's real session bus.
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={directory}/no-session-bus"
+        completed = subprocess.run([binary], input=frames, capture_output=True, env=env, timeout=30, check=True)
+        output, offset, responses = completed.stdout, 0, []
+        while offset < len(output):
+            (length,) = struct.unpack_from("<I", output, offset)
+            responses.append(json.loads(output[offset + 4:offset + 4 + length]))
+            offset += 4 + length
+        if len(responses) != len(messages) or not all(response.get("ok") for response in responses):
+            raise SystemExit(f"a request was rejected: {responses}")
+        cache = Path(directory, "cache", "plasma-thunderbird-calendar")
+        return "".join(path.read_text() for path in sorted(cache.iterdir()))
+
+
+def check(stored: str, enabled: tuple[str, ...], when: str) -> None:
+    for field, value in SECRETS.items():
+        if (value in stored) != (field in enabled):
+            state = "is still on disk" if value in stored else "was lost"
+            raise SystemExit(f"{when}: the {field} {state}")
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} /path/to/thunderbird-calendar-native-host", file=sys.stderr)
+        return 2
+
+    both = ("description", "location")
+    stale = {"stale": True, "status": "error", "error": "provider offline"}
+    for enabled in (("location",), ("description",), ()):
+        known = snapshot([event("a:1:", both), event("a:2:", both)], both)
+        names = "+".join(enabled) or "nothing"
+
+        # A calendar that reads normally.
+        check(run(sys.argv[1], [known, snapshot([event("a:1:", enabled), event("a:2:", enabled)], enabled)]),
+              enabled, f"healthy calendar, exporting {names}")
+        # A calendar that cannot be read: the host keeps its events.
+        stored = run(sys.argv[1], [known, snapshot([], enabled, **stale)])
+        check(stored, enabled, f"unreadable calendar, exporting {names}")
+        if "a:1:" not in stored or "a:2:" not in stored:
+            raise SystemExit("the events of the unreadable calendar were not kept")
+        # A removal journalled earlier still records the whole event.
+        removal = {"type": "eventChanges", "changes": [
+            {"operation": "remove", "calendarId": "a", "event": event("a:2:", both)}]}
+        check(run(sys.argv[1], [known, removal, snapshot([event("a:1:", enabled)], enabled)]),
+              enabled, f"after a journalled removal, exporting {names}")
+
+    # Nothing switched off: kept events keep their details.
+    check(run(sys.argv[1], [snapshot([event("a:1:", both)], both), snapshot([], both, **stale)]),
+          both, "unreadable calendar with everything exported")
+
+    print("Native host export-options test passed: fields that are switched off leave the cache.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

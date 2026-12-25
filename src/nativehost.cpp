@@ -816,6 +816,33 @@ bool cacheFilesIntact(const QString &cachePath, const QString &journalPath)
     return QFile::exists(cachePath) && (!journalReady || QFile::exists(journalPath));
 }
 
+// Removes from already known events the fields that the extension says it no
+// longer exports.
+QJsonArray withoutDisabledFields(const QJsonArray &events, const QJsonObject &exportOptions)
+{
+    QStringList disabled;
+    if (!exportOptions.value(QStringLiteral("descriptions")).toBool(true)) {
+        disabled << QStringLiteral("description");
+    }
+    if (!exportOptions.value(QStringLiteral("locations")).toBool(true)) {
+        disabled << QStringLiteral("location");
+    }
+    if (disabled.isEmpty()) {
+        return events;
+    }
+    QJsonArray result;
+    for (const QJsonValue &value : events) {
+        QJsonObject event = value.toObject();
+        for (const QString &field : std::as_const(disabled)) {
+            if (event.contains(field)) {
+                event.insert(field, QString());
+            }
+        }
+        result.append(event);
+    }
+    return result;
+}
+
 // A calendar reported as stale with no events (for example a provider that was
 // still loading, or failed before anything could be read) must not erase events
 // that are already known. Keep the cached events for such a calendar; it stays
@@ -850,7 +877,8 @@ QJsonObject preserveStaleCalendarEvents(const QJsonObject &incoming, const QJson
         if (known == cachedEvents.constEnd()) {
             continue;
         }
-        calendar.insert(QStringLiteral("events"), known.value());
+        calendar.insert(QStringLiteral("events"),
+                        withoutDisabledFields(known.value(), incoming.value(QStringLiteral("exportOptions")).toObject()));
         calendars.replace(index, calendar);
         preserved = true;
     }
@@ -1121,7 +1149,10 @@ bool acceptSnapshot(const QJsonObject &message,
     // themselves (their number, names, colours, status) cannot be expressed as
     // event deltas and falls through to a full rewrite, as does a record that
     // cannot be journalled.
+    // A change of export options is a rewrite too: journal records hold the
+    // previous form of each event, including fields that are now switched off.
     if (incrementalUpdate && cacheIntact && !deltas.isEmpty()
+        && cachedSnapshot.value(QStringLiteral("exportOptions")) == snapshot.value(QStringLiteral("exportOptions"))
         && calendarMetadata(cachedSnapshot) == calendarMetadata(snapshot)) {
         const QString journalRevision = cachedSnapshot.value(QStringLiteral("contentRevision")).toString();
         QString journalError;

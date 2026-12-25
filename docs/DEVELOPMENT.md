@@ -85,13 +85,14 @@ The Qt tests cover floating-time parsing under `Europe/London`, `America/New_Yor
 
 `calendar-config-model.cpp` tests the model behind the calendar selection page of the Plasma settings: the calendars it lists (a calendar without an id is skipped, one without a name shows its id), a saved selection applying as saved (including an explicitly empty one), single-row change notifications, what `saveConfig()` writes and a new model reads back, reloading, invalid indexes and the role names, and snapshots that are not JSON or above the size limit. It runs without a D-Bus session.
 
-After building the native host, run the frame-size, timing, stale-calendar, cache-removal, journal-header and snapshot-limit tests. The last one lowers the host's limit on `events.json` to check that an oversized snapshot is refused with `SNAPSHOT_TOO_LARGE` and that an oversized cache file is not used and is replaced by the next full snapshot:
+After building the native host, run the frame-size, timing, stale-calendar, cache-removal, export-options, journal-header and snapshot-limit tests. The last one lowers the host's limit on `events.json` to check that an oversized snapshot is refused with `SNAPSHOT_TOO_LARGE` and that an oversized cache file is not used and is replaced by the next full snapshot:
 
 ```sh
 python3 tests/native-host-limit.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-timing.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-stale-calendars.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-cache-removed.py ./build/bin/thunderbird-calendar-native-host
+python3 tests/native-host-export-options.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-journal-header.py ./build/bin/thunderbird-calendar-native-host
 python3 tests/native-host-snapshot-limit.py ./build/bin/thunderbird-calendar-native-host
 ```
