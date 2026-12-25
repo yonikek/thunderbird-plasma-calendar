@@ -15,7 +15,7 @@ let
   # is installed (Arch, for one), KDE's ECM registers one more test, an AppStream
   # check, which is why such a build lists 26. The sandbox build logs "Could not
   # set up the appstream test" and lists 25.
-  expectedTests = 26;
+  expectedTests = 27;
 in
 package.overrideAttrs (old: {
   pname = "${old.pname}-tests";

@@ -230,7 +230,7 @@ The cache directory is restricted to the user (0700), and the files are restrict
 
 Only one Thunderbird profile per Unix user can use the integration at a time, including across native, Flatpak and NixOS installations. Close the first Thunderbird instance completely before switching profiles. If another profile owns the lock, the second instance reports the conflict and retries synchronisation with bounded backoff.
 
-The cache is **not encrypted** and contains exported event data, including descriptions when enabled. Protect your user account and consider this before exporting sensitive calendars. Removing the cache while the host is running is not recommended; stop Thunderbird first.
+The cache is **not encrypted** and contains exported event data, including descriptions when enabled. Protect your user account and consider this before exporting sensitive calendars. If the cache is removed while the host is running, the host writes it again with the next change or refresh; to remove the exported data, stop Thunderbird first.
 
 ## Troubleshooting
 
