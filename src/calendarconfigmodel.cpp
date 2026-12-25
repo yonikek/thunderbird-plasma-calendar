@@ -97,14 +97,23 @@ void CalendarConfigModel::setEnabled(const QString &calendarId, bool enabled)
 
 void CalendarConfigModel::saveConfig()
 {
+    KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("ThunderbirdCalendarPlugin"));
+    // A saved selection is exhaustive: calendars that are not in it stay hidden.
+    // Write one only when the user has changed a calendar, so that saving another
+    // setting neither freezes the list nor, before any calendar is known, saves
+    // an empty selection.
     QStringList selected;
-    for (const Calendar &calendar : std::as_const(m_calendars)) {
+    bool selectionChanged = false;
+    for (Calendar &calendar : m_calendars) {
         if (calendar.checked) {
             selected.push_back(calendar.id);
         }
+        selectionChanged = selectionChanged || calendar.checked != calendar.savedChecked;
+        calendar.savedChecked = calendar.checked;
     }
-    KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("ThunderbirdCalendarPlugin"));
-    group.writeEntry(QStringLiteral("calendars"), selected);
+    if (selectionChanged) {
+        group.writeEntry(QStringLiteral("calendars"), selected);
+    }
     group.writeEntry(QStringLiteral("showStaleEvents"), m_showStaleEvents);
     group.sync();
     notifyConfigurationChanged();
@@ -135,6 +144,7 @@ void CalendarConfigModel::reload()
                 calendar.id = object.value(QStringLiteral("id")).toString();
                 calendar.name = object.value(QStringLiteral("name")).toString(calendar.id);
                 calendar.checked = !explicitSelection || selected.contains(calendar.id);
+                calendar.savedChecked = calendar.checked;
                 if (!calendar.id.isEmpty()) {
                     m_calendars.push_back(calendar);
                 }

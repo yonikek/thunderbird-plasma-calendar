@@ -191,6 +191,59 @@ void saveConfigWritesTheSelectionAndRoundTrips()
             QStringLiteral("a new model shows what was saved"));
 }
 
+void savingWithoutACalendarChangeKeepsTheSelectionAsItIs()
+{
+    const QString key = QStringLiteral("calendars");
+    // Before any calendar is known.
+    reset();
+    {
+        CalendarConfigModel model;
+        model.setShowStaleEvents(false);
+        model.saveConfig();
+        require(!configGroup().hasKey(key), QStringLiteral("an empty list must not be saved as a selection"));
+        require(!configGroup().readEntry(QStringLiteral("showStaleEvents"), true),
+                QStringLiteral("the other setting is still saved"));
+    }
+
+    // With calendars listed, but none of them touched: new ones must keep appearing.
+    reset();
+    writeSnapshot({calendarJson(QStringLiteral("a"), QStringLiteral("Work"))});
+    {
+        CalendarConfigModel model;
+        model.setShowStaleEvents(false);
+        model.setEnabled(QStringLiteral("a"), false);
+        model.setEnabled(QStringLiteral("a"), true); // and back again
+        model.saveConfig();
+        require(!configGroup().hasKey(key), QStringLiteral("an unchanged selection is not written"));
+    }
+
+    // A saved selection survives the cache being absent.
+    KConfigGroup group = configGroup();
+    group.writeEntry(key, QStringList{QStringLiteral("a")});
+    group.sync();
+    QFile::remove(snapshotPath());
+    {
+        CalendarConfigModel model;
+        model.setShowStaleEvents(true);
+        model.saveConfig();
+        require(configGroup().readEntry(key, QStringList()) == QStringList{QStringLiteral("a")},
+                QStringLiteral("a saved selection must not be overwritten by an empty list"));
+    }
+
+    // Unchecking the last calendar is still a selection.
+    writeSnapshot({calendarJson(QStringLiteral("a"), QStringLiteral("Work"))});
+    CalendarConfigModel model;
+    model.setEnabled(QStringLiteral("a"), false);
+    model.saveConfig();
+    require(configGroup().hasKey(key) && configGroup().readEntry(key, QStringList()).isEmpty(),
+            QStringLiteral("an empty selection that the user made is saved"));
+    // Changing it back and saving again writes it again.
+    model.setEnabled(QStringLiteral("a"), true);
+    model.saveConfig();
+    require(configGroup().readEntry(key, QStringList()) == QStringList{QStringLiteral("a")},
+            QStringLiteral("a second change is saved too"));
+}
+
 void reloadFollowsTheCacheAndTheSettings()
 {
     reset();
@@ -283,6 +336,7 @@ int main(int argc, char **argv)
     setEnabledChangesOneCalendarAndNotifies();
     showStaleEventsNotifiesOnlyOnChange();
     saveConfigWritesTheSelectionAndRoundTrips();
+    savingWithoutACalendarChangeKeepsTheSelectionAsItIs();
     reloadFollowsTheCacheAndTheSettings();
     invalidIndexesAndRoleNames();
     unusableSnapshotsAreIgnored();
