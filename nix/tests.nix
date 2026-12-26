@@ -8,13 +8,13 @@
 { pkgs, package }:
 
 let
-  # What `ctest -N` lists when every group is registered: 10 Qt tests (the
+  # What `ctest -N` lists when every group is registered: 11 Qt tests (the
   # floating-time test runs in four time zones), 7 extension tests, the XPI and
-  # contract tests, and 6 host tests. Raise this when adding a test, so that a
+  # contract tests, and 8 host tests. Raise this when adding a test, so that a
   # test that goes unregistered is noticed. It is a minimum: where appstreamcli
   # is installed (Arch, for one), KDE's ECM registers one more test, an AppStream
-  # check, which is why such a build lists 26. The sandbox build logs "Could not
-  # set up the appstream test" and lists 25.
+  # check, which is why such a build lists 29. The sandbox build logs "Could not
+  # set up the appstream test" and lists 28.
   expectedTests = 28;
 in
 package.overrideAttrs (old: {
