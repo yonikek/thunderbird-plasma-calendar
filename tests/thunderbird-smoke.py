@@ -116,7 +116,8 @@ class Marionette:
         self.buffer = b""
         self.number = 0
         self._receive()  # the greeting
-        self.command("WebDriver:NewSession", {})
+        session = self.command("WebDriver:NewSession", {})
+        self.version = session["capabilities"].get("browserVersion", "unknown")
 
     def _receive(self):
         while True:
@@ -436,19 +437,21 @@ def main() -> int:
             # Never reach the user's real session bus.
             DBUS_SESSION_BUS_ADDRESS=f"unix:path={directory}/no-session-bus",
             TZ="UTC",
+            # Lets Marionette run scripts with Thunderbird's own privileges. Newer
+            # releases refuse the "chrome" context without it.
+            MOZ_REMOTE_ALLOW_SYSTEM_ACCESS="1",
         )
         log_path = directory / "thunderbird.log"
         with log_path.open("w") as log:
             process = subprocess.Popen(
-                [options.thunderbird, "--headless", "--marionette", "--remote-allow-system-access",
-                 "--no-remote", "--profile", str(directory / "profile")],
+                [options.thunderbird, "--headless", "--marionette", "--no-remote", "--profile", str(directory / "profile")],
                 env=environment, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         failure = None
         smoke = None
         try:
             marionette = Marionette(port, process)
+            print("Thunderbird", marionette.version, flush=True)
             marionette.command("Marionette:SetContext", {"value": "chrome"})
-            print("Thunderbird", marionette.run("return Services.appinfo.version;"))
             marionette.command("Addon:Install", {"path": str(Path(options.xpi).resolve()), "temporary": True})
             smoke = Smoke(marionette, directory / "cache/plasma-thunderbird-calendar", traffic)
             scenarios(smoke, directory)
