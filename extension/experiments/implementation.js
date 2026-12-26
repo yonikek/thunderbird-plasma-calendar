@@ -515,9 +515,6 @@ var tbCalendarBridge = (() => {
     // Provider batches that are open, by calendar ID. Each holds back only its
     // own calendar's changes, so a slow or stuck one delays no other calendar.
     const batches = new Map();
-    // The key of a batch whose calendar is unknown. No change carries this ID,
-    // so such a batch holds none back; reads are treated as overlapping it.
-    const UNATTRIBUTED = null;
     const recentItemLoads = new Map();
 
     const markRecentItemChange = calendar => {
@@ -676,9 +673,11 @@ var tbCalendarBridge = (() => {
           if (batch.changes.length > 0) {
             notifyItemChanges(batch.changes);
           }
-          if (id !== UNATTRIBUTED) {
-            markRecentItemChange({ id });
-          }
+          // A batch can replace a calendar's contents: an .ics reload adds the
+          // current items and reports nothing about those that are gone. The
+          // onLoad() that follows is then the only sign of it, so it must not
+          // be taken for an echo of the notifications.
+          recentItemLoads.delete(id);
           if (batch.needsRefresh || batch.overflow) {
             notify();
           }
@@ -690,7 +689,7 @@ var tbCalendarBridge = (() => {
       onLoad(calendar) {
         const id = calendarIdOf(calendar);
         const expiry = id === null ? 0 : (recentItemLoads.get(id) || 0);
-        if (expiry > Date.now()) {
+        if (!batches.has(id) && expiry > Date.now()) {
           recentItemLoads.delete(id);
           debugInfo("ignored redundant onLoad following direct item notifications", id);
           return;
