@@ -171,18 +171,40 @@ const change = uid => ({
   assert.equal(sentMessages.at(-1).type, "eventChanges",
     "queued direct changes should resume after the recovery snapshot is acknowledged");
 
-  // Permanent validation/capacity errors are reported and never retried.
+  // A permanent validation/capacity error is reported and the same update is
+  // never sent again. A full snapshot replaces what was dropped, so that
+  // Plasma does not stay out of date until the periodic refresh.
+  const sentUids = () => sentMessages.filter(message => message.type === "eventChanges")
+    .flatMap(message => message.changes.map(value => value.event.uid));
+  const snapshotCount = () => sentMessages.filter(message => message.type === "snapshot").length;
+  const snapshotsBeforePermanentError = snapshotCount();
   responsePlans.push({ ok: false, code: "EVENT_LIMIT_EXCEEDED", error: "test event limit exceeded" });
   itemChangeListener([change("permanent-error")]);
   await runTimer(120);
-  assert.equal(vm.runInContext("itemChangeRetriesExhausted", context), true,
-    "permanent error should pause direct updates");
   assert.ok(errors.some(line => line.includes("test event limit exceeded")),
     "permanent error must be visible even with debug logging disabled");
-  const afterPermanentError = sentMessages.length;
   assert.ok(![...timers.values()].some(timer => timer.delay === 1500),
     "permanent error must not schedule an automatic retry");
-  assert.equal(sentMessages.length, afterPermanentError);
+  assert.equal(vm.runInContext("itemChangeRetriesExhausted", context), false,
+    "a permanent error must not stop later direct updates");
+  await runTimer(2500);
+  assert.equal(snapshotCount(), snapshotsBeforePermanentError + 1,
+    "a dropped direct update should be replaced by a full snapshot");
+  assert.equal(snapshotOptions.at(-1).useCache, false, "that snapshot must bypass the extension cache");
+  assert.equal(sentUids().filter(uid => uid === "permanent-error").length, 1,
+    "the rejected update must not be sent again");
+  itemChangeListener([change("after-permanent-error")]);
+  await runTimer(120);
+  assert.equal(sentUids().at(-1), "after-permanent-error", "later updates are still sent directly");
+
+  // If the snapshot is rejected for good too, that is the end of it: no loop.
+  responsePlans.push({ ok: false, code: "INVALID_EVENT_CHANGES", error: "test invalid change" });
+  responsePlans.push({ ok: false, code: "SNAPSHOT_TOO_LARGE", error: "test snapshot too large" });
+  itemChangeListener([change("rejected-twice")]);
+  await runTimer(120);
+  await runTimer(2500);
+  assert.deepEqual([...timers.values()].map(timer => timer.delay).filter(delay => delay !== 0), [],
+    "nothing is left to retry after both requests were rejected for good");
 
   // A competing native-host profile lock pauses writes but retries a full
   // snapshot at a controlled interval so the extension resumes when available.

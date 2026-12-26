@@ -306,10 +306,15 @@ async function flushItemChanges() {
       debugLog("warn", `native host requested snapshot recovery (${code}); pausing direct updates until the full snapshot is committed`);
       requestRefresh();
     } else if (PERMANENT_NATIVE_ERROR_CODES.has(code)) {
-      // Do not retry the same invalid or unsupported update indefinitely.
-      // Report this even when verbose debug logging is disabled.
+      // Do not retry the same invalid or unsupported update. Report this even
+      // when verbose debug logging is disabled. The batch is dropped, so read
+      // the calendars again to bring the cache up to date. Later changes are
+      // still sent directly. If the snapshot is rejected for good as well,
+      // refreshCalendarCache() reports that and does not retry.
       console.error("Thunderbird Plasma Calendar:", error.message || error);
-      itemChangeRetriesExhausted = true;
+      itemChangeRetryAttempts = 0;
+      fullRefreshNext = true;
+      requestRefresh();
     } else {
       restoreFailedBatch();
       itemChangeRetryAttempts++;
