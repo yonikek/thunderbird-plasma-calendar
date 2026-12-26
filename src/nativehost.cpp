@@ -816,8 +816,9 @@ bool cacheFilesIntact(const QString &cachePath, const QString &journalPath)
     return QFile::exists(cachePath) && (!journalReady || QFile::exists(journalPath));
 }
 
-// Removes from already known events the fields that the extension says it no
-// longer exports.
+// Removes the fields that the extension says it no longer exports, from events
+// that may still carry them: ones the host already knows, and direct changes
+// prepared before the setting was switched off.
 QJsonArray withoutDisabledFields(const QJsonArray &events, const QJsonObject &exportOptions)
 {
     QStringList disabled;
@@ -1316,6 +1317,10 @@ bool acceptEventChanges(const QJsonObject &message,
     }
     timings->calendarIndexMs = phase.nsecsElapsed() / 1000000.0;
 
+    // The options of the last full snapshot, which is newer than any change
+    // that was waiting while they changed.
+    const QJsonObject exportOptions = cachedSnapshot.value(QStringLiteral("exportOptions")).toObject();
+
     QHash<QString, QHash<QString, QJsonObject>> changesByCalendar;
     QElapsedTimer validationTimer;
     validationTimer.start();
@@ -1391,7 +1396,8 @@ bool acceptEventChanges(const QJsonObject &message,
         for (const QString &uid : std::as_const(orderedUids)) {
             const QJsonObject change = calendarIt.value().value(uid);
             const QString operation = change.value(QStringLiteral("operation")).toString();
-            const QJsonObject event = change.value(QStringLiteral("event")).toObject();
+            const QJsonObject event =
+                withoutDisabledFields({change.value(QStringLiteral("event"))}, exportOptions).first().toObject();
             const auto oldIt = eventMap.constFind(uid);
             const bool exists = oldIt != eventMap.cend();
 
