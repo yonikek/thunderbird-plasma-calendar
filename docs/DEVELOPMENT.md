@@ -71,6 +71,20 @@ node tests/options-page.cjs
 
 They cover reconnecting after an unresponsive native host, settings clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries. `options-page.cjs` runs the real options page script and settings module against a minimal fake DOM built from the ids in `options.html`: it covers the stored values shown, the limits on both controls of each number, the length controls that follow the export and truncation switches, the slider and number field staying in step, clamping and status messages, saves kept in order, submitting, restoring defaults, the advanced section and storage failures. `background-errors.cjs` also checks that a snapshot the host refuses as above its cache limit is reported and not retried.
 
+### Thunderbird smoke test
+
+The mock tests cannot notice that Thunderbird's calendar interfaces or observer behaviour have changed. `tests/thunderbird-smoke.py` installs the built XPI into a throwaway profile of a real, headless Thunderbird, edits calendars through Marionette (the automation protocol built into Thunderbird) and checks what the real native host stores. It covers direct additions, edits and deletions, all-day events, tasks, recurring series with an edited and a deleted occurrence, batches, an `.ics` calendar whose file changes, and disabled and removed calendars. It fails if the extension logs an error.
+
+It runs under a temporary `HOME`, needs no display or D-Bus session, uses no network, and takes about a minute. It needs Python and a Thunderbird that is not sandboxed (a distribution or nixpkgs package, not Flatpak or Snap):
+
+```sh
+cmake -S . -B build -G Ninja -DTBCAL_SMOKE_TEST_THUNDERBIRD="$(command -v thunderbird)"
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure -L thunderbird
+```
+
+CI runs it against Arch Linux's current Thunderbird on every push and pull request, and weekly so that a new release is noticed.
+
 ### C++ and native-host tests
 
 Configure and build the project with testing enabled (the default when using CTest):

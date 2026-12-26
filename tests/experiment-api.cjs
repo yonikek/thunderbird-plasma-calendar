@@ -452,6 +452,33 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
     expect(delivered(), [], 'an overflowed batch sends no changes');
     expect(fallbackRefreshes - refreshes, 1, 'an overflowed batch asks for one snapshot');
 
+    // Reloading an .ics calendar is reported as a batch that adds the current
+    // items, then onLoad. Nothing reports the items that are gone, so only a
+    // snapshot can remove them: that onLoad is not redundant.
+    const feed = makeCalendar('batch-feed');
+    for (const [what, ids] of [['a reload', ['current']], ['a reload of an emptied calendar', []]]) {
+      refreshes = fallbackRefreshes;
+      observers.calendar.onStartBatch(feed);
+      ids.forEach(id => observers.calendar.onAddItem(itemOf(feed, id)));
+      observers.calendar.onEndBatch(feed);
+      observers.calendar.onLoad(feed);
+      expect(fallbackRefreshes - refreshes, 1, what);
+    }
+    // The same when an item changed shortly before the reload.
+    observers.calendar.onModifyItem(itemOf(feed, 'current'), itemOf(feed, 'current'));
+    observers.calendar.onAddItem(itemOf(feed, 'edited'));
+    refreshes = fallbackRefreshes;
+    observers.calendar.onStartBatch(feed);
+    observers.calendar.onEndBatch(feed);
+    observers.calendar.onLoad(feed);
+    expect(fallbackRefreshes - refreshes, 1, 'a reload just after a direct change');
+    // An onLoad that only echoes a direct change is still ignored.
+    observers.calendar.onAddItem(itemOf(feed, 'single'));
+    refreshes = fallbackRefreshes;
+    observers.calendar.onLoad(feed);
+    expect(fallbackRefreshes - refreshes, 0, 'an onLoad following a single change');
+    directChanges.length = 0;
+
     // Leave the counters as the checks below expect them.
     fallbackRefreshes = 0;
   }
