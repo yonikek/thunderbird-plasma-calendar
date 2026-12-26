@@ -398,6 +398,64 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
   }
   if (fallbackRefreshes !== 0) throw new Error('ordinary item changes unexpectedly requested a full calendar refresh');
 
+  // Each calendar's batch holds back only that calendar.
+  {
+    const slow = makeCalendar('batch-slow');
+    const other = makeCalendar('batch-other');
+    const itemOf = (target, id) => Object.assign(Object.create(event), { id, calendar: target });
+    const delivered = () => directChanges.splice(0).map(
+      changes => changes.map(value => `${value.operation} ${value.calendarId} ${value.event.uid.split(':')[1]}`).join(', '));
+    const expect = (actual, expected, what) => {
+      if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+        throw new Error(`${what}: expected ${JSON.stringify(expected)}, saw ${JSON.stringify(actual)}`);
+      }
+    };
+    directChanges.length = 0;
+    let refreshes = fallbackRefreshes;
+
+    observers.calendar.onStartBatch(slow);
+    observers.calendar.onAddItem(itemOf(slow, 'held'));
+    observers.calendar.onAddItem(itemOf(other, 'free'));
+    expect(delivered(), ['add batch-other free'], 'a change of a calendar that is not in a batch');
+    observers.calendar.onPropertyChanged(other, 'name', 'renamed', 'old');
+    expect(fallbackRefreshes - refreshes, 1, 'a property change of a calendar that is not in a batch');
+    refreshes = fallbackRefreshes;
+
+    // A second batch that ends first delivers its own changes.
+    observers.calendar.onStartBatch(other);
+    observers.calendar.onAddItem(itemOf(other, 'batched'));
+    observers.calendar.onEndBatch(other);
+    expect(delivered(), ['add batch-other batched'], 'the batch that ended first');
+
+    // A move between calendars is split between them.
+    observers.calendar.onModifyItem(itemOf(other, 'moved'), itemOf(slow, 'moved'));
+    expect(delivered(), ['add batch-other moved'], 'the side of a move that is not in a batch');
+
+    observers.calendar.onEndBatch(slow);
+    expect(delivered(), ['add batch-slow held, remove batch-slow moved'], 'what the slow batch held');
+    expect(fallbackRefreshes - refreshes, 0, 'refreshes for ordinary batched changes');
+
+    // Overflowing one batch leaves the other calendar's changes alone.
+    observers.calendar.onStartBatch(slow);
+    observers.calendar.onStartBatch(other);
+    observers.calendar.onAddItem(itemOf(other, 'kept'));
+    const many = {
+      ...event, id: 'too-many', calendar: slow,
+      recurrenceInfo: { getOccurrences: (_start, _end, maxCount) => Array.from({ length: maxCount }, (_, index) => ({
+        ...itemOf(slow, 'too-many'), recurrenceId: { icalString: `r${index}` } })) }
+    };
+    observers.calendar.onAddItem(many);
+    observers.calendar.onEndBatch(other);
+    expect(delivered(), ['add batch-other kept'], 'the batch beside an overflowing one');
+    expect(fallbackRefreshes - refreshes, 0, 'refreshes before the overflowing batch ends');
+    observers.calendar.onEndBatch(slow);
+    expect(delivered(), [], 'an overflowed batch sends no changes');
+    expect(fallbackRefreshes - refreshes, 1, 'an overflowed batch asks for one snapshot');
+
+    // Leave the counters as the checks below expect them.
+    fallbackRefreshes = 0;
+  }
+
   const largeRecurrenceMaxCounts = [];
   function largeRecurringMaster(id, count) {
     return {
