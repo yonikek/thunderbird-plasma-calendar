@@ -2,7 +2,8 @@
 """Switching off description or location export removes them from the cache.
 
 That includes the events the host keeps for a calendar that could not be read,
-and the previous forms of events recorded in the journal.
+the previous forms of events recorded in the journal, and direct changes that
+were prepared before the setting was switched off.
 
 Usage: python3 tests/native-host-export-options.py /path/to/thunderbird-calendar-native-host
 """
@@ -36,12 +37,25 @@ def snapshot(events: list[dict], enabled: tuple[str, ...], **calendar) -> dict:
     }}
 
 
-def run(binary: str, messages: list[dict]) -> str:
-    """Sends the messages to one host and returns everything it left on disk."""
+def converse(binary: str, env: dict, messages: list[dict]) -> None:
+    """Runs one host process for these messages."""
     frames = b""
     for number, message in enumerate(messages):
         payload = json.dumps(dict(message, requestId=str(number))).encode()
         frames += struct.pack("<I", len(payload)) + payload
+    completed = subprocess.run([binary], input=frames, capture_output=True, env=env, timeout=30, check=True)
+    output, offset, responses = completed.stdout, 0, []
+    while offset < len(output):
+        (length,) = struct.unpack_from("<I", output, offset)
+        responses.append(json.loads(output[offset + 4:offset + 4 + length]))
+        offset += 4 + length
+    if len(responses) != len(messages) or not all(response.get("ok") for response in responses):
+        raise SystemExit(f"a request was rejected: {responses}")
+
+
+def run(binary: str, *sessions: list[dict]) -> str:
+    """Sends each session to its own host, one after another on the same cache,
+    and returns everything left on disk."""
     with tempfile.TemporaryDirectory(prefix="tb-calendar-export-options-test-") as directory:
         env = os.environ.copy()
         env["XDG_CACHE_HOME"] = f"{directory}/cache"
@@ -49,14 +63,8 @@ def run(binary: str, messages: list[dict]) -> str:
         os.mkdir(env["XDG_RUNTIME_DIR"], 0o700)
         # Never reach the user's real session bus.
         env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={directory}/no-session-bus"
-        completed = subprocess.run([binary], input=frames, capture_output=True, env=env, timeout=30, check=True)
-        output, offset, responses = completed.stdout, 0, []
-        while offset < len(output):
-            (length,) = struct.unpack_from("<I", output, offset)
-            responses.append(json.loads(output[offset + 4:offset + 4 + length]))
-            offset += 4 + length
-        if len(responses) != len(messages) or not all(response.get("ok") for response in responses):
-            raise SystemExit(f"a request was rejected: {responses}")
+        for messages in sessions:
+            converse(binary, env, messages)
         cache = Path(directory, "cache", "plasma-thunderbird-calendar")
         return "".join(path.read_text() for path in sorted(cache.iterdir()))
 
@@ -93,7 +101,24 @@ def main() -> int:
         check(run(sys.argv[1], [known, removal, snapshot([event("a:1:", enabled)], enabled)]),
               enabled, f"after a journalled removal, exporting {names}")
 
-    # Nothing switched off: kept events keep their details.
+        # A change queued before the setting was switched off arrives after the
+        # new snapshot, still carrying every field.
+        off = snapshot([event("a:1:", enabled)], enabled)
+        for operation, uid in (("modify", "a:1:"), ("add", "a:2:")):
+            late = {"type": "eventChanges", "changes": [
+                {"operation": operation, "calendarId": "a", "event": dict(event(uid, both), title="late")}]}
+            for when, sessions in (("", ([known, off, late],)),
+                                   (" after a host restart", ([known, off], [late]))):
+                stored = run(sys.argv[1], *sessions)
+                check(stored, enabled, f"late {operation}{when}, exporting {names}")
+                if '"late"' not in stored:
+                    raise SystemExit(f"late {operation}{when}: the rest of the change was lost")
+
+    # Nothing switched off: kept events and direct changes keep their details.
+    edit = {"type": "eventChanges", "changes": [
+        {"operation": "add", "calendarId": "a", "event": event("a:2:", both)}]}
+    check(run(sys.argv[1], [snapshot([event("a:1:", ())], both), edit]),
+          both, "direct change with everything exported")
     check(run(sys.argv[1], [snapshot([event("a:1:", both)], both), snapshot([], both, **stale)]),
           both, "unreadable calendar with everything exported")
 
