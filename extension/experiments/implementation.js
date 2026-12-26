@@ -512,15 +512,13 @@ var tbCalendarBridge = (() => {
 
   function createObservers(notify, invalidateCalendar, notifyItemChanges) {
     const watched = name => WATCHED_PROPERTIES.has(String(name).toLowerCase());
-    let batchDepth = 0;
-    let batchNeedsRefresh = false;
-    let batchHadItemChanges = false;
-    let batchOverflow = false;
-    const batchChanges = [];
-    const batchInvalidated = new Set();
-    const batchCalendarIds = new Set();
+    // Provider batches that are open, by calendar ID. Each holds back only its
+    // own calendar's changes, so a slow or stuck one delays no other calendar.
+    const batches = new Map();
+    // The key of a batch whose calendar is unknown. No change carries this ID,
+    // so such a batch holds none back; reads are treated as overlapping it.
+    const UNATTRIBUTED = null;
     const recentItemLoads = new Map();
-    let batchGlobalInvalidated = false;
 
     const markRecentItemChange = calendar => {
       const id = calendarIdOf(calendar);
@@ -536,27 +534,18 @@ var tbCalendarBridge = (() => {
       }, RECENT_ITEM_LOAD_SUPPRESSION_MS);
     };
 
-    const invalidateDuringBatch = calendar => {
-      const id = calendarIdOf(calendar);
-      if (id === null) {
-        if (!batchGlobalInvalidated) {
-          invalidateCalendar(null);
-          batchGlobalInvalidated = true;
-        }
-      } else if (!batchInvalidated.has(id)) {
-        invalidateCalendar(calendar);
-        batchInvalidated.add(id);
-        batchCalendarIds.add(id);
-      }
+    const overflow = batch => {
+      batch.changes.length = 0;
+      batch.overflow = true;
     };
 
     const changed = calendar => {
-      if (batchDepth > 0) {
-        batchNeedsRefresh = true;
-        invalidateDuringBatch(calendar);
+      invalidateCalendar(calendar);
+      const batch = batches.get(calendarIdOf(calendar));
+      if (batch) {
+        batch.needsRefresh = true;
         return;
       }
-      invalidateCalendar(calendar);
       notify();
     };
 
@@ -588,20 +577,24 @@ var tbCalendarBridge = (() => {
       if (affectedCalendars.length === 0) {
         affectedCalendars.push({ calendar: null, id: null });
       }
+      // A calendar in a batch was invalidated when the batch started, and is
+      // not read into the cache while it lasts.
+      const openBatches = [];
+      let outsideBatch = false;
       for (const affected of affectedCalendars) {
-        if (batchDepth > 0) {
-          invalidateDuringBatch(affected.calendar);
+        const batch = batches.get(affected.id);
+        if (batch) {
+          openBatches.push(batch);
         } else {
           invalidateCalendar(affected.calendar);
+          outsideBatch = true;
         }
       }
 
       // Once a provider batch has overflowed, the full snapshot is the only
-      // authoritative result. Continue invalidating affected calendars, but
-      // do not expand or serialise more recurrence instances from this batch.
-      if (batchDepth > 0 && batchOverflow) {
-        batchHadItemChanges = true;
-        batchNeedsRefresh = true;
+      // authoritative result: do not expand or serialise more recurrence
+      // instances for it.
+      if (!outsideBatch && openBatches.every(batch => batch.overflow)) {
         return;
       }
 
@@ -612,15 +605,18 @@ var tbCalendarBridge = (() => {
         debugError("could not serialise observed calendar change; scheduling a snapshot refresh:", error);
         changes = null;
       }
-      if (changes === null) {
-        if (batchDepth > 0) {
-          // A partially serialisable batch cannot be safely applied as deltas.
-          // Discard any queued prefix and recover from the complete snapshot.
-          batchHadItemChanges = true;
-          batchChanges.length = 0;
-          batchOverflow = true;
-          batchNeedsRefresh = true;
-        } else {
+      // A batch that cannot be applied as deltas, whether partly serialisable
+      // or too large, discards what it queued and ends with a full snapshot.
+      // Outside a batch that snapshot is requested at once. The size of one
+      // callback is checked before its occurrence list is kept or forwarded: a
+      // large recurring master can expand to thousands of concrete changes.
+      if (changes === null || changes.length > MAX_DIRECT_OBSERVER_CHANGES) {
+        if (changes !== null) {
+          debugInfo("calendar observer change exceeded the direct-update limit; falling back to a snapshot refresh",
+            changes.length);
+        }
+        openBatches.forEach(overflow);
+        if (outsideBatch) {
           notify();
         }
         return;
@@ -629,48 +625,29 @@ var tbCalendarBridge = (() => {
         return;
       }
 
-      // Check a single observer callback before retaining or forwarding its
-      // occurrence list. A large recurring master can expand to thousands of
-      // concrete changes even outside a provider batch.
-      if (changes.length > MAX_DIRECT_OBSERVER_CHANGES) {
-        if (batchDepth > 0) {
-          batchHadItemChanges = true;
-          batchChanges.length = 0;
-          batchOverflow = true;
-          batchNeedsRefresh = true;
-        }
-        debugInfo("calendar observer change exceeded the direct-update limit; falling back to a snapshot refresh",
-          changes.length);
-        if (batchDepth === 0) {
-          notify();
-        }
-        return;
-      }
-
       for (const affected of affectedCalendars) {
         if (affected.id !== null) {
           markRecentItemChange({ id: affected.id });
         }
       }
-      if (batchDepth > 0) {
-        batchHadItemChanges = true;
-        if (!batchOverflow) {
-          if (batchChanges.length + changes.length > MAX_DIRECT_OBSERVER_CHANGES) {
-            batchChanges.length = 0;
-            batchOverflow = true;
-            batchNeedsRefresh = true;
+      // A move between calendars can have one side in a batch and one not.
+      const direct = [];
+      for (const change of changes) {
+        const batch = batches.get(change.calendarId);
+        if (!batch) {
+          direct.push(change);
+        } else if (!batch.overflow) {
+          if (batch.changes.length >= MAX_DIRECT_OBSERVER_CHANGES) {
+            overflow(batch);
             debugInfo("calendar batch exceeded the direct-update limit; falling back to a snapshot refresh",
-              affectedCalendars.map(value => value.id || "unknown calendar").join(", "));
+              change.calendarId);
           } else {
-            // Avoid argument spreading even for bounded batches. A loop also
-            // makes this path independent of the engine's argument-count cap.
-            for (const change of changes) {
-              batchChanges.push(change);
-            }
+            batch.changes.push(change);
           }
         }
-      } else {
-        notifyItemChanges(changes);
+      }
+      if (direct.length > 0) {
+        notifyItemChanges(direct);
       }
     };
 
@@ -678,37 +655,35 @@ var tbCalendarBridge = (() => {
       QueryInterface: ChromeUtils.generateQI(["calIObserver"]),
       onStartBatch(calendar) {
         beginTrackedBatch(calendar);
-        batchDepth++;
-        invalidateDuringBatch(calendar);
+        const id = calendarIdOf(calendar);
+        const batch = batches.get(id);
+        if (batch) {
+          batch.depth++;
+          return;
+        }
+        invalidateCalendar(calendar);
+        batches.set(id, { depth: 1, needsRefresh: false, overflow: false, changes: [] });
       },
       onEndBatch(calendar) {
         const snapshotConflictResolved = endTrackedBatch(calendar);
-        if (batchDepth <= 0) {
+        const id = calendarIdOf(calendar);
+        const batch = batches.get(id);
+        if (!batch) {
           changed(calendar);
-          if (snapshotConflictResolved) {
-            notify();
+        } else if (--batch.depth === 0) {
+          batches.delete(id);
+          // An overflow has already emptied the queue.
+          if (batch.changes.length > 0) {
+            notifyItemChanges(batch.changes);
           }
-          return;
-        }
-        batchDepth--;
-        if (batchDepth === 0) {
-          if (batchHadItemChanges && !batchOverflow && batchChanges.length > 0) {
-            notifyItemChanges(batchChanges.splice(0));
-          }
-          if (batchNeedsRefresh || batchOverflow || snapshotConflictResolved) {
-            notify();
-          }
-          for (const id of batchCalendarIds) {
+          if (id !== UNATTRIBUTED) {
             markRecentItemChange({ id });
           }
-          batchNeedsRefresh = false;
-          batchHadItemChanges = false;
-          batchOverflow = false;
-          batchChanges.length = 0;
-          batchInvalidated.clear();
-          batchCalendarIds.clear();
-          batchGlobalInvalidated = false;
-        } else if (snapshotConflictResolved) {
+          if (batch.needsRefresh || batch.overflow) {
+            notify();
+          }
+        }
+        if (snapshotConflictResolved) {
           notify();
         }
       },
