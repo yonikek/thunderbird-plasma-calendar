@@ -275,6 +275,19 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(thunderbird-extension ALL DEPENDS ${THUNDERBIRD_XPI})
+
+# The smoke test needs a Thunderbird to run, so it is registered only on request:
+# cmake -DTBCAL_SMOKE_TEST_THUNDERBIRD=/usr/bin/thunderbird
+set(TBCAL_SMOKE_TEST_THUNDERBIRD "" CACHE FILEPATH
+    "Thunderbird executable for the smoke test; empty leaves the test out")
+if(BUILD_TESTING AND TBCAL_SMOKE_TEST_THUNDERBIRD)
+    add_test(NAME thunderbird-calendar-smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/thunderbird-smoke.py
+                --thunderbird ${TBCAL_SMOKE_TEST_THUNDERBIRD}
+                --host $<TARGET_FILE:thunderbird-calendar-native-host>
+                --xpi ${THUNDERBIRD_XPI})
+    set_tests_properties(thunderbird-calendar-smoke PROPERTIES LABELS thunderbird TIMEOUT 600)
+endif()
 install(FILES ${THUNDERBIRD_XPI}
     DESTINATION ${KDE_INSTALL_DATADIR}/thunderbird-plasma-calendar)
 
