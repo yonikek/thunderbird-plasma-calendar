@@ -6,6 +6,9 @@ on:
     branches: [main, master]
   pull_request:
   workflow_dispatch:
+  # A new Thunderbird or KDE release can break the build without any commit.
+  schedule:
+    - cron: "23 5 * * 1"
 
 permissions:
   contents: read
@@ -70,6 +73,30 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: ctest --test-dir build --output-on-failure --parallel 2
+
+  # Runs the built extension in the current Thunderbird release, with the real
+  # native host. This is what notices a change in Thunderbird's internal calendar
+  # interfaces, which the mock tests cannot.
+  thunderbird-smoke:
+    name: Thunderbird smoke test (Arch Linux)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 30
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git cmake ninja extra-cmake-modules python thunderbird \
+            qt6-base qt6-declarative kcoreaddons kdeclarative kconfig plasma-workspace
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DTBCAL_SMOKE_TEST_THUNDERBIRD=/usr/bin/thunderbird
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Smoke test
+        run: ctest --test-dir build --output-on-failure --label-regex thunderbird --no-tests=error
 
   # Evaluates the flake, builds its package (which also builds the XPI) and runs
   # the whole CTest suite against the Qt and KDE Frameworks of the pinned
