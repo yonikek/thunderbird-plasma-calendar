@@ -58,11 +58,12 @@ constexpr int FallbackPollIntervalMs = 30000;
 constexpr int WatchDebounceMs = 1000;
 // Announcements that arrive while a load runs are kept for the moment it ends.
 constexpr qsizetype MaxDeferredAnnouncements = 64;
-// dataReady() is delivered in chunks of this many events, so that no single
+// dataReady() is delivered in chunks of this many date entries, so that no single
 // delivery keeps the shell's main thread for long.
 constexpr int DataReadyChunkEvents = 100;
-// Above this many new events, one eventModified() per start date refreshes
-// Plasma's agenda as well as one per event, at a fraction of the cost.
+// Above this many new events, notifying one event per date that is not yet
+// covered refreshes Plasma's agenda as well as notifying every event, at a
+// fraction of the cost.
 constexpr qsizetype BulkAdditionThreshold = 200;
 
 QString fileFingerprint(const QString &path)
