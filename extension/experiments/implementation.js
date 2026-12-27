@@ -227,9 +227,9 @@ var tbCalendarBridge = (() => {
     return "";
   }
 
-  function itemFilter() {
+  function itemFilter(options) {
     return Ci.calICalendar.ITEM_FILTER_TYPE_EVENT |
-      Ci.calICalendar.ITEM_FILTER_TYPE_TODO |
+      (options.includeTasks ? Ci.calICalendar.ITEM_FILTER_TYPE_TODO : 0) |
       Ci.calICalendar.ITEM_FILTER_CLASS_OCCURRENCES |
       Ci.calICalendar.ITEM_FILTER_COMPLETED_ALL;
   }
@@ -279,6 +279,20 @@ var tbCalendarBridge = (() => {
     const isTodo = typeof item.isTodo === "function"
       ? item.isTodo()
       : Boolean(item.isTodo);
+    // The native host is told these two about each task, so that it can apply
+    // the settings to tasks it already has.
+    let taskState = null;
+    if (isTodo) {
+      // Filtered here, not only by the query: observer changes come through
+      // this function too, so completing a task removes it, and reopening it
+      // adds it again.
+      taskState = { completed: Boolean(item.isCompleted), undated: !item.entryDate && !item.dueDate };
+      if (!options.includeTasks
+          || (taskState.undated && !options.includeUndatedTasks)
+          || (taskState.completed && !options.includeCompletedTasks)) {
+        return null;
+      }
+    }
     const { start, end } = itemDateTimes(item, isTodo);
     if (!start || !end) {
       return null;
@@ -310,7 +324,8 @@ var tbCalendarBridge = (() => {
       endFloating: serializedEnd.floating,
       allDay: Boolean(start.isDate),
       kind: isTodo ? "todo" : "event",
-      color: itemColor || calendarColor
+      color: itemColor || calendarColor,
+      ...taskState
     };
   }
 
@@ -343,6 +358,9 @@ var tbCalendarBridge = (() => {
       options.includeLocations ? 1 : 0,
       options.truncateDescriptions ? 1 : 0,
       options.truncateLocations ? 1 : 0,
+      options.includeTasks ? 1 : 0,
+      options.includeUndatedTasks ? 1 : 0,
+      options.includeCompletedTasks ? 1 : 0,
       options.maxDescriptionChars,
       options.maxLocationChars
     ].join("|");
@@ -790,7 +808,7 @@ var tbCalendarBridge = (() => {
 
   async function readChunk(calendar, from, to, calendarEntry, exportOptions, seen, yielder, timing, logTiming, timeoutMs) {
     const stream = calendar.getItems(
-      itemFilter(),
+      itemFilter(exportOptions),
       0,
       cal.dtz.jsDateToDateTime(from),
       cal.dtz.jsDateToDateTime(to)
@@ -947,6 +965,9 @@ var tbCalendarBridge = (() => {
               includeLocations: Boolean(options && options.includeLocations === true),
               truncateDescriptions: !options || options.truncateDescriptions !== false,
               truncateLocations: Boolean(options && options.truncateLocations === true),
+              includeTasks: !options || options.includeTasks !== false,
+              includeUndatedTasks: !options || options.includeUndatedTasks !== false,
+              includeCompletedTasks: Boolean(options && options.includeCompletedTasks === true),
               maxDescriptionChars: Math.min(1000, Math.max(1, Number(options && options.maxDescriptionChars) || 300)),
               maxLocationChars: Math.min(1000, Math.max(1, Number(options && options.maxLocationChars) || 200)),
               queryTimeoutSeconds: Math.min(300, Math.max(5,

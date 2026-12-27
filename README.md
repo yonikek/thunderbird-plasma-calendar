@@ -201,6 +201,7 @@ journalctl --user -u xdg-native-messaging-proxy -n 50
 The extension options page controls the export window. **Show advanced settings** exposes:
 
 - **Event details:** export descriptions (default on) and locations (default off). Locations are stored for potential future use but are not currently displayed by the Plasma provider.
+- **Tasks:** exported by default. While they are, tasks without a date are included on the day they were created (default on; a task whose data records no creation date is left out), and completed tasks can be included too (default off).
 - **Text truncation:** descriptions are truncated by default; location truncation is off by default. Each has an independent limit from 1 to 1000 characters.
 - **Calendar query timeout:** 60 seconds per 30-day query by default; configurable from 5 to 300 seconds.
 - **Debug logging:** off by default. When enabled, refresh and native-host timings are written to Thunderbird's Error Console (Ctrl+Shift+J).

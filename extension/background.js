@@ -382,6 +382,9 @@ async function refreshCalendarCache() {
       includeLocations: settings.exportLocations,
       truncateDescriptions: settings.truncateDescriptions,
       truncateLocations: settings.truncateLocations,
+      includeTasks: settings.exportTasks,
+      includeUndatedTasks: settings.exportUndatedTasks,
+      includeCompletedTasks: settings.exportCompletedTasks,
       maxDescriptionChars: settings.maxDescriptionChars,
       maxLocationChars: settings.maxLocationChars,
       queryTimeoutSeconds: settings.queryTimeoutSeconds,
@@ -392,7 +395,10 @@ async function refreshCalendarCache() {
     // could not be read, and must strip what is no longer exported from them.
     snapshot.exportOptions = {
       descriptions: settings.exportDescriptions,
-      locations: settings.exportLocations
+      locations: settings.exportLocations,
+      tasks: settings.exportTasks,
+      undatedTasks: settings.exportUndatedTasks,
+      completedTasks: settings.exportCompletedTasks
     };
     snapshotBuilt = true;
     const readFinished = performance.now();

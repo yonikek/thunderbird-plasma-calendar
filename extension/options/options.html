@@ -40,6 +40,22 @@
         </div>
       </section>
 
+      <section class="settings-section" aria-labelledby="taskSettingsHeading">
+        <h2 id="taskSettingsHeading">Tasks</h2>
+        <label class="check">
+          <input type="checkbox" id="exportTasks">
+          Export tasks
+        </label>
+        <label class="check dependent">
+          <input type="checkbox" id="exportUndatedTasks">
+          Include tasks without a date, on the day they were created
+        </label>
+        <label class="check dependent">
+          <input type="checkbox" id="exportCompletedTasks">
+          Include completed tasks
+        </label>
+      </section>
+
       <button type="button" id="toggleAdvanced" class="advanced-toggle"
               aria-expanded="false" aria-controls="advancedSettings">
         Show advanced settings

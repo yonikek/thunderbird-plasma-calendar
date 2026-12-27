@@ -122,6 +122,36 @@ def main() -> int:
     check(run(sys.argv[1], [snapshot([event("a:1:", both)], both), snapshot([], both, **stale)]),
           both, "unreadable calendar with everything exported")
 
+    # Tasks that are switched off leave the cache in the same ways.
+    def task(uid: str, **state) -> dict:
+        return {**event(uid, ()), "kind": "todo", "completed": False, "undated": False, **state}
+
+    tasks = [event("a:event:", ()), task("a:open:"), task("a:done:", completed=True),
+             task("a:undated:", undated=True)]
+
+    def with_tasks(items: list[dict], options: dict, **calendar) -> dict:
+        message = snapshot(items, (), **calendar)
+        message["snapshot"]["exportOptions"].update(options)
+        return message
+
+    everything = {"tasks": True, "undatedTasks": True, "completedTasks": True}
+    for options, gone in (({"tasks": False}, {"a:open:", "a:done:", "a:undated:"}),
+                          ({"completedTasks": False}, {"a:done:"}),
+                          ({"undatedTasks": False}, {"a:undated:"})):
+        options = {**everything, **options}
+        kept = [item for item in tasks if item["uid"] not in gone]
+        late = {"type": "eventChanges", "changes": [
+            {"operation": "add" if item["uid"] in gone else "modify", "calendarId": "a",
+             "event": dict(item, title="late " + item["uid"])} for item in tasks]}
+        for when, messages in (
+                ("an unreadable calendar", [with_tasks(tasks, everything), with_tasks([], options, **stale)]),
+                ("late changes", [with_tasks(tasks, everything), with_tasks(kept, options), late])):
+            stored = run(sys.argv[1], messages)
+            for item in tasks:
+                if (item["uid"] in stored) == (item["uid"] in gone):
+                    state = "is still on disk" if item["uid"] in gone else "was lost"
+                    raise SystemExit(f"{when}, {options}: {item['uid']} {state}")
+
     print("Native host export-options test passed: fields that are switched off leave the cache.")
     return 0
 
