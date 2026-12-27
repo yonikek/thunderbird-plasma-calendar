@@ -831,16 +831,39 @@ bool isExcluded(const QJsonObject &event, const QJsonObject &exportOptions)
         || (!exported("completedTasks") && event.value(QStringLiteral("completed")).toBool());
 }
 
-// Removes the fields that the extension says it no longer exports.
-QJsonObject withoutDisabledFields(QJsonObject event, const QJsonObject &exportOptions)
+// Shortens text to a limit, the way truncate() in the extension does. Zero
+// means no limit.
+QString truncated(const QString &text, int maxChars)
 {
-    const auto blankUnlessExported = [&](const char *option, const QString &field) {
-        if (!exportOptions.value(QLatin1String(option)).toBool(true) && event.contains(field)) {
+    if (maxChars <= 0 || text.size() <= maxChars) {
+        return text;
+    }
+    QString cut = text.left(maxChars - 1);
+    if (!cut.isEmpty() && cut.back().isHighSurrogate()) {
+        cut.chop(1);
+    }
+    while (!cut.isEmpty() && cut.back().isSpace()) {
+        cut.chop(1);
+    }
+    return cut + QChar(0x2026);
+}
+
+// Removes the fields that the extension says it no longer exports, and applies
+// its length limits to the others.
+QJsonObject withFieldOptions(QJsonObject event, const QJsonObject &exportOptions)
+{
+    const auto apply = [&](const char *option, const char *limit, const QString &field) {
+        if (!event.contains(field)) {
+            return;
+        }
+        if (!exportOptions.value(QLatin1String(option)).toBool(true)) {
             event.insert(field, QString());
+        } else {
+            event.insert(field, truncated(event.value(field).toString(), exportOptions.value(QLatin1String(limit)).toInt()));
         }
     };
-    blankUnlessExported("descriptions", QStringLiteral("description"));
-    blankUnlessExported("locations", QStringLiteral("location"));
+    apply("descriptions", "maxDescriptionChars", QStringLiteral("description"));
+    apply("locations", "maxLocationChars", QStringLiteral("location"));
     return event;
 }
 
@@ -853,7 +876,7 @@ QJsonArray withExportOptions(const QJsonArray &events, const QJsonObject &export
     for (const QJsonValue &value : events) {
         const QJsonObject event = value.toObject();
         if (!isExcluded(event, exportOptions)) {
-            result.append(withoutDisabledFields(event, exportOptions));
+            result.append(withFieldOptions(event, exportOptions));
         }
     }
     return result;
@@ -1412,7 +1435,7 @@ bool acceptEventChanges(const QJsonObject &message,
             const QJsonObject change = calendarIt.value().value(uid);
             const QString operation = change.value(QStringLiteral("operation")).toString();
             const QJsonObject event =
-                withoutDisabledFields(change.value(QStringLiteral("event")).toObject(), exportOptions);
+                withFieldOptions(change.value(QStringLiteral("event")).toObject(), exportOptions);
             const auto oldIt = eventMap.constFind(uid);
             const bool exists = oldIt != eventMap.cend();
 

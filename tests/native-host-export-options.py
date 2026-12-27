@@ -152,6 +152,30 @@ def main() -> int:
                     state = "is still on disk" if item["uid"] in gone else "was lost"
                     raise SystemExit(f"{when}, {options}: {item['uid']} {state}")
 
+    # A shorter length limit reaches the same events. The limit counts UTF-16
+    # units, never splits a surrogate pair and drops space before the ellipsis.
+    def limited(limit: int, fields: dict, **calendar) -> dict:
+        message = snapshot([dict(event("a:1:", ()), **fields)] if fields else [], both, **calendar)
+        message["snapshot"]["exportOptions"].update(maxDescriptionChars=limit, maxLocationChars=limit)
+        return message
+
+    for full, shortened in (("0123456789-TAIL", "012345678\u2026"),
+                            ("01234567 9-TAIL", "01234567\u2026"),
+                            ("01234567\U0001F600-TAIL", "01234567\u2026")):
+        fields = {"description": full, "location": full}
+        late = {"type": "eventChanges", "changes": [
+            {"operation": "modify", "calendarId": "a", "event": dict(event("a:1:", ()), title="late", **fields)}]}
+        for when, messages in (
+                ("an unreadable calendar", [limited(0, fields), limited(10, {}, **stale)]),
+                ("a late change", [limited(0, fields), limited(10, {"description": shortened,
+                                                                   "location": shortened}), late])):
+            stored = run(sys.argv[1], messages)
+            if "TAIL" in stored:
+                raise SystemExit(f"{when}: the longer text is still on disk")
+            # The host writes text as UTF-8.
+            if stored.count(shortened) < 2:
+                raise SystemExit(f"{when}: expected {shortened!r} for both fields, found {stored!r}")
+
     print("Native host export-options test passed: fields that are switched off leave the cache.")
     return 0
 
