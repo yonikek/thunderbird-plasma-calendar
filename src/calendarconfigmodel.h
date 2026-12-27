@@ -47,6 +47,11 @@ private:
         bool savedChecked = true;
     };
     QVector<Calendar> m_calendars;
+    // Calendar choices that differ from the saved ones, by ID. They survive
+    // reload(), including while their calendar is not listed.
+    QHash<QString, bool> m_unsaved;
     bool m_showStaleEvents = true;
+    bool m_savedShowStaleEvents = true;
     bool m_showMultiDayEventsOnEveryDay = true;
+    bool m_savedShowMultiDayEventsOnEveryDay = true;
 };

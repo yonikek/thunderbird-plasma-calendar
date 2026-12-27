@@ -398,7 +398,12 @@ async function refreshCalendarCache() {
       locations: settings.exportLocations,
       tasks: settings.exportTasks,
       undatedTasks: settings.exportUndatedTasks,
-      completedTasks: settings.exportCompletedTasks
+      completedTasks: settings.exportCompletedTasks,
+      // Zero means no limit.
+      maxDescriptionChars: settings.exportDescriptions && settings.truncateDescriptions
+        ? settings.maxDescriptionChars : 0,
+      maxLocationChars: settings.exportLocations && settings.truncateLocations
+        ? settings.maxLocationChars : 0
     };
     snapshotBuilt = true;
     const readFinished = performance.now();
