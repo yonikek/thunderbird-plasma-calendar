@@ -47,6 +47,18 @@ configure_file(
 )
 
 include(CTest)
+# The Plasma provider, also compiled into its test.
+set(TBCAL_PROVIDER_SOURCES
+    src/calendareventplugin.cpp
+    src/calendareventplugin.h
+    src/provider/applyview.cpp
+    src/provider/cachereader.cpp
+    src/provider/emission.cpp
+    src/provider/eventconversion.cpp
+    src/provider/loading.cpp
+    src/provider/revisions.cpp
+)
+
 if(BUILD_TESTING)
     add_executable(thunderbird-calendar-floating-time-test tests/floating-time.cpp)
     target_link_libraries(thunderbird-calendar-floating-time-test PRIVATE Qt6::Core)
@@ -91,8 +103,7 @@ if(BUILD_TESTING)
     # D-Bus session; envelopes are delivered by invoking the provider's slot.
     add_executable(thunderbird-calendar-plugin-stale-test
         tests/plugin-stale-transitions.cpp
-        src/calendareventplugin.cpp
-        src/calendareventplugin.h
+        ${TBCAL_PROVIDER_SOURCES}
     )
     target_include_directories(thunderbird-calendar-plugin-stale-test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -223,7 +234,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.kde.plasma.thunderbird_calendar.js
 # Plasma 6 CalendarEvents provider. This is discovered by EventPluginsManager
 # from the plasmacalendarplugins KPlugin namespace.
 kcoreaddons_add_plugin(thunderbirdcalendar
-    SOURCES src/calendareventplugin.cpp src/calendareventplugin.h src/plasmalogging.h
+    SOURCES ${TBCAL_PROVIDER_SOURCES} src/plasmalogging.h
     INSTALL_NAMESPACE "plasmacalendarplugins"
 )
 target_include_directories(thunderbirdcalendar PRIVATE ${TBCAL_GENERATED_DIR})

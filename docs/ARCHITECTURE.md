@@ -36,6 +36,7 @@ Plasma Digital Clock agenda
 | `src/host/` | The rest of the host: `framing` (native-messaging frames and responses), `requests` (validating and accepting snapshots and direct changes), `cachestore` (snapshot and journal persistence), `exportoptions` (applying export settings to events already held), `announce` (D-Bus revision announcements) and `hosttimings`. |
 | `src/cachecommon.h`, `src/revisionutils.h` | Cache paths, journal format and replay, and the revision chain, shared by the host and the plugin. |
 | `src/calendareventplugin.*` | Plasma `CalendarEvents` plugin: loads the cache on a worker thread, reconciles it with what Plasma shows, watches the cache and publishes events to the Digital Clock. |
+| `src/provider/` | The rest of the plugin: `loading` (reading a view on the worker thread), `applyview` (comparing it with what Plasma shows), `revisions` (following journalled changes), `emission` (delivering signals in slices), `eventconversion`, `cachereader` and `constants`. |
 | `src/cachefingerprinttracker.h` | Retry and backoff bookkeeping for cache reads that failed. |
 | `src/calendarvisibility.h` | Rules for showing or hiding events of stale calendars. |
 | `src/calendartimeutils.h` | Floating-time conversion helpers. |

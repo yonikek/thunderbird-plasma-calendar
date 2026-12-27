@@ -41,7 +41,9 @@ def main() -> int:
     qml = read(root, "src/ThunderbirdCalendarConfig.qml")
     model_h = read(root, "src/calendarconfigmodel.h")
     model_cpp = read(root, "src/calendarconfigmodel.cpp")
-    plugin_cpp = read(root, "src/calendareventplugin.cpp")
+    plugin_sources = ["src/calendareventplugin.cpp"] + sorted(
+        path.relative_to(root).as_posix() for path in (root / "src/provider").glob("*.[ch]*"))
+    plugin_cpp = "\n".join(read(root, source) for source in plugin_sources)
     plugin_h = read(root, "src/calendareventplugin.h")
     host_sources = ["src/nativehost.cpp"] + sorted(
         path.relative_to(root).as_posix() for path in (root / "src/host").glob("*.[ch]*"))
