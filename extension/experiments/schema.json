@@ -46,6 +46,18 @@
                 "type": "boolean",
                 "optional": true
               },
+              "includeTasks": {
+                "type": "boolean",
+                "optional": true
+              },
+              "includeUndatedTasks": {
+                "type": "boolean",
+                "optional": true
+              },
+              "includeCompletedTasks": {
+                "type": "boolean",
+                "optional": true
+              },
               "maxDescriptionChars": {
                 "type": "integer",
                 "optional": true
@@ -124,6 +136,14 @@
                     },
                     "color": {
                       "type": "string"
+                    },
+                    "completed": {
+                      "type": "boolean",
+                      "optional": true
+                    },
+                    "undated": {
+                      "type": "boolean",
+                      "optional": true
                     }
                   }
                 }

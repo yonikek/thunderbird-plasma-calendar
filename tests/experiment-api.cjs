@@ -479,6 +479,37 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
     expect(fallbackRefreshes - refreshes, 0, 'an onLoad following a single change');
     directChanges.length = 0;
 
+    // Task settings apply to observed changes, so a change of state moves a
+    // task in or out of the export.
+    const todo = (id, extra) => ({
+      ...itemOf(other, id), isTodo: true, entryDate: event.startDate, dueDate: event.endDate,
+      isCompleted: false, ...extra
+    });
+    const taskOptions = { includeDescriptions: true, includeLocations: true, useCache: false };
+    const observed = async (settings, act) => {
+      await api.getSnapshot(start, end, { ...taskOptions, ...settings });
+      directChanges.length = 0;
+      act();
+      return directChanges.splice(0).flat().map(value =>
+        `${value.operation} ${value.event.uid.split(':')[1]} ${value.event.completed}/${value.event.undated}`);
+    };
+    const open = todo('t');
+    const done = todo('t', { isCompleted: true });
+    const undated = todo('u', { entryDate: null, dueDate: null, creationDate: event.startDate });
+    const all = () => {
+      observers.calendar.onAddItem(open);
+      observers.calendar.onModifyItem(done, open);
+      observers.calendar.onModifyItem(open, done);
+      observers.calendar.onAddItem(undated);
+    };
+    expect(await observed({}, all),
+      ['add t false/false', 'remove t false/false', 'add t false/false', 'add u false/true'], 'the default task settings');
+    expect(await observed({ includeCompletedTasks: true }, all),
+      ['add t false/false', 'modify t true/false', 'modify t false/false', 'add u false/true'], 'with completed tasks');
+    expect(await observed({ includeUndatedTasks: false }, () => observers.calendar.onAddItem(undated)),
+      [], 'without undated tasks');
+    expect(await observed({ includeTasks: false }, all), [], 'without tasks');
+
     // Leave the counters as the checks below expect them.
     fallbackRefreshes = 0;
   }
