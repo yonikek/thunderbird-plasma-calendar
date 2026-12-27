@@ -32,7 +32,8 @@ Plasma Digital Clock agenda
 | `extension/background.js` | MailExtension background script: schedules full snapshots and refreshes, queues and coalesces observer changes, sends native messages and tracks their acknowledgements, reconnects and retries with bounded backoff. |
 | `extension/experiments/implementation.js` | Experiment API: reads calendars and events through Thunderbird's calendar interfaces, registers calendar observers, keeps the per-calendar cache and guards reads against races with provider batches. |
 | `extension/settings.js`, `extension/options/` | Setting defaults and validation, and the options page. |
-| `src/nativehost.cpp` | Native-messaging host: frame handling, validation, snapshot and journal persistence, revision announcements and the per-user lock. |
+| `src/nativehost.cpp` | Native-messaging host: the per-user lock and the message loop. |
+| `src/host/` | The rest of the host: `framing` (native-messaging frames and responses), `requests` (validating and accepting snapshots and direct changes), `cachestore` (snapshot and journal persistence), `exportoptions` (applying export settings to events already held), `announce` (D-Bus revision announcements) and `hosttimings`. |
 | `src/cachecommon.h`, `src/revisionutils.h` | Cache paths, journal format and replay, and the revision chain, shared by the host and the plugin. |
 | `src/calendareventplugin.*` | Plasma `CalendarEvents` plugin: loads the cache on a worker thread, reconciles it with what Plasma shows, watches the cache and publishes events to the Digital Clock. |
 | `src/cachefingerprinttracker.h` | Retry and backoff bookkeeping for cache reads that failed. |

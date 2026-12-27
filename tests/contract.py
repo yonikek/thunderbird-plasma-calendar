@@ -43,7 +43,9 @@ def main() -> int:
     model_cpp = read(root, "src/calendarconfigmodel.cpp")
     plugin_cpp = read(root, "src/calendareventplugin.cpp")
     plugin_h = read(root, "src/calendareventplugin.h")
-    host_cpp = read(root, "src/nativehost.cpp")
+    host_sources = ["src/nativehost.cpp"] + sorted(
+        path.relative_to(root).as_posix() for path in (root / "src/host").glob("*.[ch]*"))
+    host_cpp = "\n".join(read(root, source) for source in host_sources)
     common_h = read(root, "src/cachecommon.h")
     cmake = read(root, "CMakeLists.txt")
     background = read(root, "extension/background.js")

@@ -198,7 +198,14 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 
-add_executable(thunderbird-calendar-native-host src/nativehost.cpp)
+add_executable(thunderbird-calendar-native-host
+    src/nativehost.cpp
+    src/host/announce.cpp
+    src/host/cachestore.cpp
+    src/host/exportoptions.cpp
+    src/host/framing.cpp
+    src/host/requests.cpp
+)
 target_link_libraries(thunderbird-calendar-native-host PRIVATE Qt6::Core Qt6::DBus)
 install(TARGETS thunderbird-calendar-native-host RUNTIME DESTINATION ${KDE_INSTALL_BINDIR})
 
