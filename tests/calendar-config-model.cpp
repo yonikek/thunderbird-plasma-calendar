@@ -266,6 +266,67 @@ void savingWithoutACalendarChangeKeepsTheSelectionAsItIs()
             QStringLiteral("a second change is saved too"));
 }
 
+void refreshingKeepsUnsavedChanges()
+{
+    reset();
+    const QJsonObject work = calendarJson(QStringLiteral("a"), QStringLiteral("Work"));
+    const QJsonObject home = calendarJson(QStringLiteral("b"), QStringLiteral("Home"));
+    writeSnapshot({work, home});
+    CalendarConfigModel model;
+    model.setEnabled(QStringLiteral("b"), false);
+    model.setShowStaleEvents(false);
+    model.setShowMultiDayEventsOnEveryDay(false);
+    model.reload();
+    require(enabledAt(model, 0) && !enabledAt(model, 1), QStringLiteral("a refresh keeps the calendar choices"));
+    require(!model.showStaleEvents() && !model.showMultiDayEventsOnEveryDay(),
+            QStringLiteral("a refresh keeps the option choices"));
+
+    // Even while the calendar is missing from the list.
+    writeSnapshot({work});
+    model.reload();
+    writeSnapshot({work, home});
+    model.reload();
+    require(!enabledAt(model, 1), QStringLiteral("a choice outlasts its calendar being missing"));
+    require(!configGroup().hasKey(QStringLiteral("calendars")), QStringLiteral("refreshing saves nothing"));
+    model.saveConfig();
+    require(configGroup().readEntry(QStringLiteral("calendars"), QStringList()) == QStringList{QStringLiteral("a")},
+            QStringLiteral("the kept choices are saved"));
+
+    // Once saved, the options follow the settings again.
+    KConfigGroup group = configGroup();
+    group.writeEntry(QStringLiteral("showStaleEvents"), true);
+    group.sync();
+    model.reload();
+    require(model.showStaleEvents(), QStringLiteral("an applied option follows the settings"));
+}
+
+void missingCalendarsStaySelected()
+{
+    const QString key = QStringLiteral("calendars");
+    reset();
+    KConfigGroup group = configGroup();
+    group.writeEntry(key, QStringList{QStringLiteral("a"), QStringLiteral("away")});
+    group.sync();
+    writeSnapshot({calendarJson(QStringLiteral("a"), QStringLiteral("Work")),
+                   calendarJson(QStringLiteral("b"), QStringLiteral("Home"))});
+    CalendarConfigModel model;
+    model.setEnabled(QStringLiteral("b"), true);
+    model.saveConfig();
+    require(configGroup().readEntry(key, QStringList())
+                == QStringList({QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("away")}),
+            QStringLiteral("a selected calendar that is not listed stays selected"));
+
+    // Without a saved selection, and with nothing listed, there is nothing to write.
+    reset();
+    writeSnapshot({calendarJson(QStringLiteral("a"), QStringLiteral("Work"))});
+    CalendarConfigModel emptied;
+    emptied.setEnabled(QStringLiteral("a"), false);
+    QFile::remove(snapshotPath());
+    emptied.reload();
+    emptied.saveConfig();
+    require(!configGroup().hasKey(key), QStringLiteral("no empty selection for calendars that disappeared"));
+}
+
 void reloadFollowsTheCacheAndTheSettings()
 {
     reset();
@@ -360,6 +421,8 @@ int main(int argc, char **argv)
     multiDaySettingIsSavedAndReloaded();
     saveConfigWritesTheSelectionAndRoundTrips();
     savingWithoutACalendarChangeKeepsTheSelectionAsItIs();
+    refreshingKeepsUnsavedChanges();
+    missingCalendarsStaySelected();
     reloadFollowsTheCacheAndTheSettings();
     invalidIndexesAndRoleNames();
     unusableSnapshotsAreIgnored();
