@@ -259,6 +259,19 @@ class Smoke:
             if (changes) { ExtensionStorageIDB.notifyListeners(extension.id, changes); }
         """, EXTENSION_ID, values)
 
+    def on_disk(self, text: str) -> bool:
+        """Whether the text is anywhere in the cache files, journal records included."""
+        return any(text.encode() in path.read_bytes() for path in self.cache.iterdir() if path.is_file())
+
+    def details(self, calendar: str) -> dict[str, tuple[str, str]]:
+        """Description and location by title."""
+        return {event["title"]: (event["description"], event["location"])
+                for event in self.stored().get(calendar, [])}
+
+    def expect_details(self, what: str, calendar: str, expected: dict[str, tuple[str, str]]) -> None:
+        self.wait_for(f"{what} ({calendar}: {expected}, found {self.details(calendar)})",
+                      lambda: self.details(calendar) == expected)
+
     def expect_set(self, what: str, calendar: str, expected: set[str]) -> None:
         def matches() -> bool:
             titles = self.titles(calendar)
@@ -428,6 +441,49 @@ def scenarios(smoke: Smoke, directory: Path) -> None:
         raise Failure("a task was sent although tasks are switched off")
     smoke.set_options(exportTasks=True, exportUndatedTasks=True, exportCompletedTasks=False)
     smoke.expect_set("the default settings again", tasks, {"Appointment", "Lunch", "Dated", "Undated", "Later"})
+
+    print("switching descriptions and locations off and on, and limiting their length")
+    details = "Smoke details"
+    smoke.create_calendar(details)
+    smoke.settle()
+    note, place = "private-note-about-the-meeting", "private-room-on-the-third-floor"
+    task_note = "private-note-about-the-task"
+    smoke.add(details, timed("detail-event", "Briefing", 0, f"DESCRIPTION:{note}", f"LOCATION:{place}"))
+    smoke.add(details, component("VTODO", "detail-task", "Prepare", f"DUE:{stamp(1, 12)}",
+                                 f"DESCRIPTION:{task_note}"))
+    full = {"Briefing": (note, ""), "Prepare": (task_note, "")}
+    smoke.expect_details("descriptions, and no locations by default", details, full)
+    smoke.settle()
+    # A change leaves the earlier form of the event in the journal.
+    smoke.change(details, "detail-event", """
+        const changed = item.clone(); changed.title = "Debriefing"; await calendar.modifyItem(changed, item);
+    """)
+    full = {"Debriefing": (note, ""), "Prepare": (task_note, "")}
+    smoke.expect_details("the renamed event", details, full)
+
+    def expect_gone(what: str, *texts: str) -> None:
+        smoke.wait_for(what, lambda: not any(smoke.on_disk(text) for text in texts))
+
+    smoke.set_options(exportDescriptions=False)
+    smoke.expect_details("no descriptions", details, {"Debriefing": ("", ""), "Prepare": ("", "")})
+    expect_gone("descriptions to leave every cache file", note, task_note)
+    smoke.set_options(exportDescriptions=True)
+    smoke.expect_details("descriptions again", details, full)
+
+    smoke.set_options(exportLocations=True)
+    smoke.expect_details("locations switched on", details,
+                         {"Debriefing": (note, place), "Prepare": (task_note, "")})
+    smoke.set_options(exportLocations=False)
+    smoke.expect_details("locations switched off", details, full)
+    expect_gone("locations to leave every cache file", place)
+
+    smoke.set_options(maxDescriptionChars=13)
+    smoke.expect_details("shortened descriptions", details,
+                         {"Debriefing": ("private-note\u2026", ""), "Prepare": ("private-note\u2026", "")})
+    expect_gone("the longer descriptions to leave every cache file", note, task_note)
+    smoke.set_options(truncateDescriptions=False)
+    smoke.expect_details("whole descriptions again", details, full)
+    smoke.set_options(truncateDescriptions=True, maxDescriptionChars=300)
 
     print("disabled and removed calendars lose their events")
     smoke.tb.run("calendarNamed('Smoke home').setProperty('disabled', true);")
