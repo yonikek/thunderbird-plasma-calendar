@@ -248,6 +248,24 @@ class Smoke:
             await calendarNamed(args[0]).addItem(new Item(args[1]));
         """, calendar, component)
 
+    def set_options(self, **values) -> None:
+        """Changes the extension's settings, as its options page does."""
+        self.tb.run("""
+            const { ExtensionStorageIDB } = ChromeUtils.importESModule("resource://gre/modules/ExtensionStorageIDB.sys.mjs");
+            const { extension } = WebExtensionPolicy.getByID(args[0]);
+            await ExtensionStorageIDB.selectBackend({ extension });
+            const database = await ExtensionStorageIDB.open(ExtensionStorageIDB.getStoragePrincipal(extension));
+            const changes = await database.set(args[1]);
+            if (changes) { ExtensionStorageIDB.notifyListeners(extension.id, changes); }
+        """, EXTENSION_ID, values)
+
+    def expect_set(self, what: str, calendar: str, expected: set[str]) -> None:
+        def matches() -> bool:
+            titles = self.titles(calendar)
+            return titles is not None and sorted(titles) == sorted(expected)
+
+        self.wait_for(f"{what} ({calendar}: {sorted(expected)})", matches)
+
     def change(self, calendar: str, item_id: str, body: str, *arguments) -> None:
         """Runs `body` with the calendar and the stored item as `calendar` and `item`."""
         self.tb.run(f"""
@@ -368,6 +386,48 @@ def scenarios(smoke: Smoke, directory: Path) -> None:
     write_ics()
     smoke.tb.run("calendarNamed('Feed').refresh();")
     smoke.expect_titles("the emptied .ics calendar", "Feed", [])
+
+    print("task settings, and completing and reopening a task")
+    tasks = "Smoke tasks"
+    smoke.create_calendar(tasks)
+    mark = smoke.settle()
+    smoke.add(tasks, timed("tasks-event", "Appointment"))
+    smoke.add(tasks, component("VTODO", "dated", "Dated", f"DUE:{stamp(1, 12)}"))
+    # Thunderbird records when a task was created. CREATED is optional in
+    # iCalendar, and without it an undated task has no day to appear on.
+    smoke.add(tasks, component("VTODO", "undated", "Undated", f"CREATED:{stamp(0, 8)}"))
+    smoke.add(tasks, component("VTODO", "no-date", "No date at all"))
+    smoke.add(tasks, component("VTODO", "done", "Done", f"DUE:{stamp(1, 12)}", "STATUS:COMPLETED"))
+    # By default, undated tasks are exported and completed ones are not.
+    smoke.expect_set("the default task settings", tasks, {"Appointment", "Dated", "Undated"})
+    smoke.settle()
+
+    mark = smoke.settle()
+    smoke.change(tasks, "dated", """
+        const changed = item.clone(); changed.isCompleted = true; await calendar.modifyItem(changed, item);
+    """)
+    smoke.expect_set("a completed task to go", tasks, {"Appointment", "Undated"})
+    smoke.change(tasks, "dated", """
+        const changed = item.clone(); changed.isCompleted = false; await calendar.modifyItem(changed, item);
+    """)
+    smoke.expect_set("a reopened task to return", tasks, {"Appointment", "Dated", "Undated"})
+    if smoke.sent_directly(mark, "Dated") != ["remove", "add"]:
+        raise Failure(f"expected a direct remove and add, saw {smoke.sent_directly(mark, 'Dated')}")
+
+    smoke.set_options(exportCompletedTasks=True)
+    smoke.expect_set("completed tasks switched on", tasks, {"Appointment", "Dated", "Undated", "Done"})
+    smoke.set_options(exportUndatedTasks=False)
+    smoke.expect_set("undated tasks switched off", tasks, {"Appointment", "Dated", "Done"})
+    smoke.set_options(exportTasks=False)
+    smoke.expect_set("tasks switched off", tasks, {"Appointment"})
+    mark = smoke.settle()
+    smoke.add(tasks, component("VTODO", "later", "Later", f"DUE:{stamp(2, 12)}"))
+    smoke.add(tasks, timed("tasks-event-2", "Lunch", 1))
+    smoke.expect_set("an event but no task added", tasks, {"Appointment", "Lunch"})
+    if smoke.sent_directly(mark, "Later"):
+        raise Failure("a task was sent although tasks are switched off")
+    smoke.set_options(exportTasks=True, exportUndatedTasks=True, exportCompletedTasks=False)
+    smoke.expect_set("the default settings again", tasks, {"Appointment", "Lunch", "Dated", "Undated", "Later"})
 
     print("disabled and removed calendars lose their events")
     smoke.tb.run("calendarNamed('Smoke home').setProperty('disabled', true);")
