@@ -12,6 +12,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <QStandardPaths>
 
 #include <utility>
@@ -103,6 +104,11 @@ void CalendarConfigModel::setEnabled(const QString &calendarId, bool enabled)
     for (int i = 0; i < m_calendars.size(); ++i) {
         if (m_calendars[i].id == calendarId && m_calendars[i].checked != enabled) {
             m_calendars[i].checked = enabled;
+            if (enabled == m_calendars[i].savedChecked) {
+                m_unsaved.remove(calendarId);
+            } else {
+                m_unsaved.insert(calendarId, enabled);
+            }
             Q_EMIT dataChanged(index(i), index(i), {CheckedRole});
             return;
         }
@@ -116,21 +122,38 @@ void CalendarConfigModel::saveConfig()
     // Write one only when the user has changed a calendar, so that saving another
     // setting neither freezes the list nor, before any calendar is known, saves
     // an empty selection.
-    QStringList selected;
-    bool selectionChanged = false;
-    for (Calendar &calendar : m_calendars) {
-        if (calendar.checked) {
-            selected.push_back(calendar.id);
+    const bool explicitSelection = group.hasKey(QStringLiteral("calendars"));
+    if (!m_unsaved.isEmpty() && (explicitSelection || !m_calendars.isEmpty())) {
+        QStringList selected;
+        QSet<QString> listed;
+        for (Calendar &calendar : m_calendars) {
+            listed.insert(calendar.id);
+            if (calendar.checked) {
+                selected.push_back(calendar.id);
+            }
+            calendar.savedChecked = calendar.checked;
         }
-        selectionChanged = selectionChanged || calendar.checked != calendar.savedChecked;
-        calendar.savedChecked = calendar.checked;
-    }
-    if (selectionChanged) {
+        // A calendar that is missing from the list just now, for instance while
+        // Thunderbird has not loaded it, stays selected.
+        const QStringList saved = group.readEntry(QStringLiteral("calendars"), QStringList());
+        for (const QString &id : saved) {
+            if (!listed.contains(id) && m_unsaved.value(id, true)) {
+                selected.push_back(id);
+            }
+        }
+        for (auto it = m_unsaved.cbegin(); it != m_unsaved.cend(); ++it) {
+            if (it.value() && !listed.contains(it.key()) && !selected.contains(it.key())) {
+                selected.push_back(it.key());
+            }
+        }
         group.writeEntry(QStringLiteral("calendars"), selected);
+        m_unsaved.clear();
     }
     group.writeEntry(QStringLiteral("showStaleEvents"), m_showStaleEvents);
     group.writeEntry(QStringLiteral("showMultiDayEventsOnEveryDay"), m_showMultiDayEventsOnEveryDay);
     group.sync();
+    m_savedShowStaleEvents = m_showStaleEvents;
+    m_savedShowMultiDayEventsOnEveryDay = m_showMultiDayEventsOnEveryDay;
     notifyConfigurationChanged();
 }
 
@@ -140,12 +163,19 @@ void CalendarConfigModel::reload()
     m_calendars.clear();
 
     const KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("ThunderbirdCalendarPlugin"));
-    const bool showStaleEvents = group.readEntry(QStringLiteral("showStaleEvents"), true);
-    const bool staleSettingChanged = m_showStaleEvents != showStaleEvents;
-    m_showStaleEvents = showStaleEvents;
-    const bool everyDay = group.readEntry(QStringLiteral("showMultiDayEventsOnEveryDay"), true);
-    const bool multiDaySettingChanged = m_showMultiDayEventsOnEveryDay != everyDay;
-    m_showMultiDayEventsOnEveryDay = everyDay;
+    // Refreshing the list must not undo what the user has changed and not yet
+    // applied: an option follows the settings only while it is untouched.
+    const auto follow = [&group](const char *key, bool *current, bool *saved) {
+        const bool stored = group.readEntry(key, true);
+        const bool value = *current == *saved ? stored : *current;
+        const bool changed = value != *current;
+        *current = value;
+        *saved = stored;
+        return changed;
+    };
+    const bool staleSettingChanged = follow("showStaleEvents", &m_showStaleEvents, &m_savedShowStaleEvents);
+    const bool multiDaySettingChanged = follow("showMultiDayEventsOnEveryDay", &m_showMultiDayEventsOnEveryDay,
+                                               &m_savedShowMultiDayEventsOnEveryDay);
     const bool explicitSelection = group.hasKey(QStringLiteral("calendars"));
     const QStringList selected = group.readEntry(QStringLiteral("calendars"), QStringList());
 
@@ -161,8 +191,11 @@ void CalendarConfigModel::reload()
                 Calendar calendar;
                 calendar.id = object.value(QStringLiteral("id")).toString();
                 calendar.name = object.value(QStringLiteral("name")).toString(calendar.id);
-                calendar.checked = !explicitSelection || selected.contains(calendar.id);
-                calendar.savedChecked = calendar.checked;
+                calendar.savedChecked = !explicitSelection || selected.contains(calendar.id);
+                calendar.checked = m_unsaved.value(calendar.id, calendar.savedChecked);
+                if (calendar.checked == calendar.savedChecked) {
+                    m_unsaved.remove(calendar.id);
+                }
                 if (!calendar.id.isEmpty()) {
                     m_calendars.push_back(calendar);
                 }
