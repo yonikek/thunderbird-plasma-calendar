@@ -10,6 +10,10 @@ const CalendarSettings = (() => {
     exportLocations: false,
     truncateDescriptions: true,
     truncateLocations: false,
+    exportTasks: true,
+    // These two apply only while tasks are exported.
+    exportUndatedTasks: true,
+    exportCompletedTasks: false,
     maxDescriptionChars: 300,
     maxLocationChars: 200,
     queryTimeoutSeconds: 60,
@@ -29,6 +33,9 @@ const CalendarSettings = (() => {
     "exportLocations",
     "truncateDescriptions",
     "truncateLocations",
+    "exportTasks",
+    "exportUndatedTasks",
+    "exportCompletedTasks",
     "enableDebugLogs"
   ]);
   const NUMERIC_KEYS = Object.freeze(Object.keys(LIMITS));
@@ -56,6 +63,9 @@ const CalendarSettings = (() => {
       exportLocations: flag("exportLocations"),
       truncateDescriptions: flag("truncateDescriptions"),
       truncateLocations: flag("truncateLocations"),
+      exportTasks: flag("exportTasks"),
+      exportUndatedTasks: flag("exportUndatedTasks"),
+      exportCompletedTasks: flag("exportCompletedTasks"),
       maxDescriptionChars: clampNumber(source.maxDescriptionChars, "maxDescriptionChars"),
       maxLocationChars: clampNumber(source.maxLocationChars, "maxLocationChars"),
       queryTimeoutSeconds: clampNumber(source.queryTimeoutSeconds, "queryTimeoutSeconds"),

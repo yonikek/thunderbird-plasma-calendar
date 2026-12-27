@@ -97,6 +97,10 @@ input[type="number"] {
   margin: 0;
 }
 
+.check.dependent {
+  margin-inline-start: 1.6em;
+}
+
 .advanced-toggle {
   justify-self: start;
   margin-block: 0.35em;

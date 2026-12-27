@@ -816,30 +816,45 @@ bool cacheFilesIntact(const QString &cachePath, const QString &journalPath)
     return QFile::exists(cachePath) && (!journalReady || QFile::exists(journalPath));
 }
 
-// Removes the fields that the extension says it no longer exports, from events
-// that may still carry them: ones the host already knows, and direct changes
-// prepared before the setting was switched off.
-QJsonArray withoutDisabledFields(const QJsonArray &events, const QJsonObject &exportOptions)
+// Whether the extension says that it no longer exports this event at all: tasks,
+// or tasks of one sort, have been switched off.
+bool isExcluded(const QJsonObject &event, const QJsonObject &exportOptions)
 {
-    QStringList disabled;
-    if (!exportOptions.value(QStringLiteral("descriptions")).toBool(true)) {
-        disabled << QStringLiteral("description");
+    if (event.value(QStringLiteral("kind")).toString() != QStringLiteral("todo")) {
+        return false;
     }
-    if (!exportOptions.value(QStringLiteral("locations")).toBool(true)) {
-        disabled << QStringLiteral("location");
-    }
-    if (disabled.isEmpty()) {
-        return events;
-    }
+    const auto exported = [&exportOptions](const char *key) {
+        return exportOptions.value(QLatin1String(key)).toBool(true);
+    };
+    return !exported("tasks")
+        || (!exported("undatedTasks") && event.value(QStringLiteral("undated")).toBool())
+        || (!exported("completedTasks") && event.value(QStringLiteral("completed")).toBool());
+}
+
+// Removes the fields that the extension says it no longer exports.
+QJsonObject withoutDisabledFields(QJsonObject event, const QJsonObject &exportOptions)
+{
+    const auto blankUnlessExported = [&](const char *option, const QString &field) {
+        if (!exportOptions.value(QLatin1String(option)).toBool(true) && event.contains(field)) {
+            event.insert(field, QString());
+        }
+    };
+    blankUnlessExported("descriptions", QStringLiteral("description"));
+    blankUnlessExported("locations", QStringLiteral("location"));
+    return event;
+}
+
+// Applies the current export options to events that may predate them: ones the
+// host already knows. Direct changes prepared before a setting was switched off
+// are treated the same way in acceptEventChanges().
+QJsonArray withExportOptions(const QJsonArray &events, const QJsonObject &exportOptions)
+{
     QJsonArray result;
     for (const QJsonValue &value : events) {
-        QJsonObject event = value.toObject();
-        for (const QString &field : std::as_const(disabled)) {
-            if (event.contains(field)) {
-                event.insert(field, QString());
-            }
+        const QJsonObject event = value.toObject();
+        if (!isExcluded(event, exportOptions)) {
+            result.append(withoutDisabledFields(event, exportOptions));
         }
-        result.append(event);
     }
     return result;
 }
@@ -879,7 +894,7 @@ QJsonObject preserveStaleCalendarEvents(const QJsonObject &incoming, const QJson
             continue;
         }
         calendar.insert(QStringLiteral("events"),
-                        withoutDisabledFields(known.value(), incoming.value(QStringLiteral("exportOptions")).toObject()));
+                        withExportOptions(known.value(), incoming.value(QStringLiteral("exportOptions")).toObject()));
         calendars.replace(index, calendar);
         preserved = true;
     }
@@ -1397,11 +1412,12 @@ bool acceptEventChanges(const QJsonObject &message,
             const QJsonObject change = calendarIt.value().value(uid);
             const QString operation = change.value(QStringLiteral("operation")).toString();
             const QJsonObject event =
-                withoutDisabledFields({change.value(QStringLiteral("event"))}, exportOptions).first().toObject();
+                withoutDisabledFields(change.value(QStringLiteral("event")).toObject(), exportOptions);
             const auto oldIt = eventMap.constFind(uid);
             const bool exists = oldIt != eventMap.cend();
 
-            if (operation == QStringLiteral("remove")) {
+            // A queued change can bring a task that is no longer exported.
+            if (operation == QStringLiteral("remove") || isExcluded(event, exportOptions)) {
                 if (exists) {
                     deltas.append(QJsonObject{
                         {QStringLiteral("operation"), QStringLiteral("remove")},

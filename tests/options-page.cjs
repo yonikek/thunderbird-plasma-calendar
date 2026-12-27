@@ -119,6 +119,23 @@ const type = async (page, key, text) => {
     }
   }
 
+  // The task choices default as documented, and the two that depend on tasks
+  // being exported are disabled without it.
+  {
+    const page = await openPage();
+    assert.equal(page.el.exportTasks.checked, true);
+    assert.equal(page.el.exportUndatedTasks.checked, true);
+    assert.equal(page.el.exportCompletedTasks.checked, false);
+    assert.equal(page.el.exportCompletedTasks.disabled, false);
+    page.el.exportTasks.checked = false;
+    await page.el.exportTasks.fire("change");
+    await settle();
+    assert.equal(page.values.exportTasks, false, "switching tasks off is saved");
+    assert.equal(page.el.exportUndatedTasks.disabled, true);
+    assert.equal(page.el.exportCompletedTasks.disabled, true);
+    assert.equal(page.values.exportUndatedTasks, true, "the dependent choices are remembered");
+  }
+
   // Stored values are shown; missing and invalid ones fall back to the defaults.
   {
     const page = await openPage({ lookBehindDays: 30, exportLocations: true, maxDescriptionChars: 99999, queryTimeoutSeconds: "abc" });
