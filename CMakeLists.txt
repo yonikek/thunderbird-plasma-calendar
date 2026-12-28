@@ -289,6 +289,10 @@ add_custom_command(
         extension/options/options.js
         extension/experiments/schema.json
         extension/experiments/implementation.js
+        extension/experiments/calendarstate.js
+        extension/experiments/observers.js
+        extension/experiments/reading.js
+        extension/experiments/serialization.js
         extension/icons/calendar.png
     VERBATIM
 )

@@ -3,6 +3,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../extension/experiments/implementation.js'), 'utf8');
 const observers = {};
+const substitutions = new Map();
 let activeReads = 0;
 let maxActiveReads = 0;
 let readFailure = false;
@@ -146,8 +147,27 @@ const context = {
     ITEM_FILTER_TYPE_TODO: 2,
     ITEM_FILTER_CLASS_OCCURRENCES: 4,
     ITEM_FILTER_COMPLETED_ALL: 8,
-  } },
-  Services: { obs: { notifyObservers() {} } },
+  }, nsISubstitutingProtocolHandler: {} },
+  Services: {
+    obs: { notifyObservers() {} },
+    io: {
+      newURI: spec => spec,
+      getProtocolHandler: () => ({
+        QueryInterface() { return this; },
+        setSubstitution(name, folder) { substitutions.set(name, folder); }
+      })
+    },
+    // implementation.js loads its sibling files with this. Like Thunderbird,
+    // it accepts them only through a resource:// substitution.
+    scriptloader: {
+      loadSubScript(url, target) {
+        const [, name, file] = /^resource:\/\/([^/]+)\/(.+)$/.exec(url) || [];
+        if (!substitutions.has(name)) throw new Error(`Trying to load untrusted URI: ${url}`);
+        const code = fs.readFileSync(path.join(__dirname, '../extension', substitutions.get(name), file), 'utf8');
+        vm.runInContext(`(function () {\n${code}\n})`, context, { filename: url }).call(target);
+      }
+    }
+  },
   console: mockConsole,
   Date, Set, Map, Promise, String, Number, Boolean, Math, Error, Array,
   TextEncoder, performance,
@@ -156,7 +176,7 @@ const context = {
 vm.createContext(context);
 vm.runInContext(source, context);
 const ApiClass = context.tbCalendarBridge;
-const api = new ApiClass().getAPI({}).tbCalendarBridge;
+const api = new ApiClass().getAPI({ extension: { rootURI: 'jar:file:///extension.xpi!/' } }).tbCalendarBridge;
 
 (async () => {
   const start = '2026-11-20T00:00:00.000Z';
