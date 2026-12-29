@@ -197,6 +197,20 @@ $(head -n 8 <<<"$problems")
 
 Install Qt 6 and KDE Frameworks 6 (KConfig, KCoreAddons, KDeclarative), or build from source."
     fi
+    # A program can have every library it needs and still be refused by the
+    # loader, so try the host. Without input it starts and exits at once; the
+    # temporary directory keeps it away from a host that Thunderbird runs.
+    local trial status=0 output
+    trial=$(mktemp -d)
+    output=$(XDG_RUNTIME_DIR=$trial XDG_CACHE_HOME=$trial "$FILES/$HOST_BINARY" </dev/null 2>&1) || status=$?
+    rm -rf -- "$trial"
+    if ((status != 0)); then
+        fail "The native host does not run on this system (exit status $status):
+
+$(tail -n 4 <<<"$output")
+
+Build from source instead; see the README."
+    fi
     # Qt refuses to load a plugin that was built with a newer minor version.
     built=$(sed -n 's/^qt=//p' "$SRC/BUILD-INFO")
     here=$(qt_version "$FILES/$HOST_BINARY") || return 0
@@ -241,7 +255,9 @@ thunderbird_running() {
 
 wait_for_thunderbird_to_close() {
     while thunderbird_running; do
-        proceed_anyway "Thunderbird is running. Quit it, then press Continue." || cancelled
+        proceed_anyway "Thunderbird is running. Quit it, then press Continue.
+
+It only notices an add-on copied into a profile when it starts." || cancelled
     done
 }
 
@@ -350,15 +366,6 @@ has_flatpak_thunderbird() {
 
 install_extension() {
     mkdir -p -- "$PROFILE/extensions" "$USER_STATE"
-    # Thunderbird replaces an add-on it already runs at its next start, but
-    # loads one that was copied in only from the start after that.
-    local first_time=yes
-    [[ -e $PROFILE/extensions/$EXTENSION_ID.xpi ]] && first_time=
-    if [[ -n $first_time ]]; then
-        THUNDERBIRD_STEP="Start Thunderbird, quit it, and start it again: it loads a new add-on only from the second start."
-    else
-        THUNDERBIRD_STEP="Start Thunderbird."
-    fi
     rm -f -- "$PROFILE/extensions/$EXTENSION_ID.xpi"
     cp -- "$FILES/$XPI" "$PROFILE/extensions/$EXTENSION_ID.xpi"
     record_profile_change xpi "$PROFILE/extensions/$EXTENSION_ID.xpi"
@@ -469,7 +476,6 @@ Continue?" || cancelled
     if [[ -n $PROFILE ]]; then wait_for_thunderbird_to_close; fi
 
     NOTES=
-    THUNDERBIRD_STEP="Start Thunderbird."
     if [[ $SCOPE == system ]]; then
         as_root --system-install || fail "The system-wide installation did not complete."
         # A manifest of your own would take precedence over the system one.
@@ -486,9 +492,7 @@ Continue?" || cancelled
 To add the extension: in Thunderbird open Add-ons and Themes, choose Install Add-on From File in the gear menu, and select $STATE_DIR/$XPI"
     fi
 
-    local next="$THUNDERBIRD_STEP
-
-Then enable Thunderbird Calendar under Configure Digital Clock → Calendar Events."
+    local next="Start Thunderbird, then enable Thunderbird Calendar under Configure Digital Clock → Calendar Events."
     if [[ $SCOPE == user && :${QT_PLUGIN_PATH:-}: != *:"$PLUGIN_DIR":* ]]; then
         message "Installed.
 

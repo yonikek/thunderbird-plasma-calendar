@@ -32,9 +32,9 @@ The `thunderbird-calendar-xpi` test fails if a built XPI does not carry the vers
 1. Set the new number in `VERSION`, commit and push.
 2. Optionally run the **Release** workflow by hand on GitHub. It builds and tests the archive without releasing anything.
 3. Tag the commit and push the tag, for example `git tag v1.2.3 && git push origin v1.2.3`. The tag must match `VERSION`.
-4. The workflow creates a draft release with the archive and its checksum. Check it on GitHub, then publish it.
+4. The workflow runs the archive's contents on Arch Linux, then creates a draft release with the archive and its checksum. Check it on GitHub, then publish it.
 
-`tools/make-release.sh OUTPUT_DIRECTORY` builds the same archive locally. Its binaries need Qt, KDE Frameworks and glibc at least as new as those of the machine that built them, which is why the workflow builds on Debian 13 rather than on a rolling distribution. The archive holds `installer/install.sh`; `tests/installer.py` runs that script against a temporary home and system tree with stand-ins for `kdialog`, `pkexec` and the other tools, and `--package ARCHIVE` tests the archive's own contents.
+`tools/make-release.sh OUTPUT_DIRECTORY` builds the same archive locally. Its binaries need Qt, KDE Frameworks and glibc at least as new as those of the machine that built them, which is why the workflow builds on Debian 13 rather than on a rolling distribution. Newer is not enough on its own: a Qt built to forbid copy relocations, as Arch Linux's is, refuses a program that has them. Debian's Qt does not ask programs to avoid them, so the workflow passes `-DCMAKE_CXX_FLAGS=-mno-direct-extern-access` to the script, and the script fails on a binary with such relocations. Normal builds are not affected. To make an archive locally against a Qt like Debian's, pass the same option. The archive holds `installer/install.sh`; `tests/installer.py` runs that script against a temporary home and system tree with stand-ins for `kdialog`, `pkexec` and the other tools, and `--package ARCHIVE` tests the archive's own contents.
 
 ## Testing
 
