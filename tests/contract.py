@@ -16,6 +16,7 @@ Usage: contract.py /path/to/source-root
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -49,6 +50,23 @@ def main() -> int:
     background = read(root, "extension/background.js")
     host_manifest = read(root, "native-messaging-host.json.in")
     ext_manifest = read(root, "extension/manifest.json")
+    installer = read(root, "installer/install.sh")
+    readme = read(root, "README.md")
+
+    # --- release installer <-> the components it installs -------------------
+    def setting(name: str) -> str:
+        found = re.search(rf"^{name}=(\S+)$", installer, re.MULTILINE)
+        check(found is not None, f"installer/install.sh does not set {name}")
+        return found.group(1) if found else ""
+
+    gecko_id = json.loads(ext_manifest)["browser_specific_settings"]["gecko"]["id"]
+    check(setting("EXTENSION_ID") == gecko_id, "the installer and the extension manifest disagree on the ID")
+    check(f'"{setting("HOST_NAME")}"' in host_manifest, "the installer writes a manifest for another host name")
+    check(f"OUTPUT_NAME {setting('HOST_BINARY')}" in cmake or f"add_executable({setting('HOST_BINARY')}" in cmake,
+          "the installer copies a host binary that is not built")
+    check(setting("XPI") in cmake, "the installer copies an XPI that is not built")
+    for name in ("PROXY_NAME", "PROXY_PREF"):
+        check(setting(name) in readme, f"the installer's {name} is not the one the README documents")
 
     # --- QML page <-> model --------------------------------------------------
     roles = set(re.findall(r'\{\s*\w+Role\s*,\s*"(\w+)"\s*\}', model_cpp))

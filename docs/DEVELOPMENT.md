@@ -25,7 +25,16 @@ The `VERSION` file in the repository root is the single source of truth. It cont
 
 `extension/manifest.json` in the source tree carries the placeholder version `0.0.0`. An add-on loaded directly from the source directory (for example through `about:debugging`) therefore reports `0.0.0`; only the built XPI has the real version.
 
-To make a release, edit `VERSION`, update any release notes, and rebuild. The `thunderbird-calendar-xpi` test fails if a built XPI does not carry the version from `VERSION`.
+The `thunderbird-calendar-xpi` test fails if a built XPI does not carry the version from `VERSION`.
+
+## Releases
+
+1. Set the new number in `VERSION`, commit and push.
+2. Optionally run the **Release** workflow by hand on GitHub. It builds and tests the archive without releasing anything.
+3. Tag the commit and push the tag, for example `git tag v1.2.3 && git push origin v1.2.3`. The tag must match `VERSION`.
+4. The workflow creates a draft release with the archive and its checksum. Check it on GitHub, then publish it.
+
+`tools/make-release.sh OUTPUT_DIRECTORY` builds the same archive locally. Its binaries need Qt, KDE Frameworks and glibc at least as new as those of the machine that built them, which is why the workflow builds on Debian 13 rather than on a rolling distribution. The archive holds `installer/install.sh`; `tests/installer.py` runs that script against a temporary home and system tree with stand-ins for `kdialog`, `pkexec` and the other tools, and `--package ARCHIVE` tests the archive's own contents.
 
 ## Testing
 
@@ -166,5 +175,7 @@ Calendar-selection changes can trigger the upstream Plasma issue described in th
 - **Build and test (Arch Linux):** builds the native host, the plugin and the XPI with Qt 6 and KDE Frameworks 6, then runs the whole CTest suite, including the D-Bus integration test.
 - **Nix flake:** `nix flake check --no-build` (evaluation, including both checks), a build of the default package, the whole CTest suite as the `tests` flake check, and a check that the host binary, the host manifest and the XPI are installed.
 - **NixOS module (VM test):** builds the module test with KVM enabled: see [NixOS module test](#nixos-module-test).
+
+`.github/workflows/release.yml` builds releases; see [Releases](#releases).
 
 To reproduce the Nix job locally, run the `nix build` commands from its steps. To reproduce the Arch job locally, build as above and run `ctest --test-dir build --output-on-failure`.
