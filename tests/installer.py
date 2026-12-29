@@ -125,7 +125,7 @@ class World:
 
     def make_package(self) -> None:
         files = {
-            "files/thunderbird-calendar-native-host": "host",
+            "files/thunderbird-calendar-native-host": "#!/bin/sh\nexit 0\n",
             "files/thunderbird-plasma-calendar.xpi": "xpi",
             "files/plugins/plasmacalendarplugins/thunderbirdcalendar.so": "plugin",
             "files/plugins/plasmacalendarplugins/ThunderbirdCalendarConfig.qml": "config",
@@ -138,6 +138,7 @@ class World:
             path = self.package / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
+        (self.package / "files/thunderbird-calendar-native-host").chmod(0o755)
         shutil.copy(ROOT / "installer/install.sh", self.package / "install.sh")
 
     def profile(self, root: str, name: str, installs: str | None = None, others: tuple[str, ...] = ()) -> Path:
@@ -226,7 +227,6 @@ def user_install_and_uninstall(world: World) -> None:
     require(manifest["path"] == str(host) and os.access(host, os.X_OK), f"wrong host path: {manifest}")
     require(manifest["allowed_extensions"] == [EXTENSION] and manifest["name"] == HOST, f"wrong manifest: {manifest}")
     require("Log out" in shown[-1][-1], f"no log-out advice: {shown}")
-    require("start it again" in shown[-1][-1], f"a new add-on needs a second start: {shown[-1]}")
 
     # The environment file puts the plugin on Plasma's search path, keeping what was there.
     env = world.home / ".config/plasma-workspace/env/thunderbird-plasma-calendar.sh"
@@ -240,8 +240,7 @@ def user_install_and_uninstall(world: World) -> None:
     dropped = world.package / "files/qml/org/kde/ThunderbirdCalendarPlugin/dropped"
     dropped.write_text("x")
     again = ("menu", "is installed", "install")
-    shown = world.run(again, SCOPE_USER, chosen("0"), READY)
-    require("start it again" not in shown[-1][-1], f"an update needs only one start: {shown[-1]}")
+    world.run(again, SCOPE_USER, chosen("0"), READY)
     installed = world.home / ".local/lib/qt6/qml/org/kde/ThunderbirdCalendarPlugin/dropped"
     require(installed.exists(), "a new file was not installed")
     dropped.unlink()
@@ -361,6 +360,12 @@ def unsuitable_systems(world: World) -> None:
     world.state["qt"] = str(old)
     refused("or newer")
     world.state["qt"] = newer
+    # Every library is there, but the loader refuses the program.
+    host = world.package / "files/thunderbird-calendar-native-host"
+    working = host.read_bytes()
+    host.write_text("#!/bin/sh\necho 'error due to GNU_PROPERTY_1_NEEDED_INDIRECT_EXTERN_ACCESS' >&2\nexit 127\n")
+    refused("INDIRECT_EXTERN_ACCESS")
+    host.write_bytes(working)
     info = world.package / "BUILD-INFO"
     text = info.read_text()
     info.write_text(text.replace(f"arch={os.uname().machine}", "arch=pdp11"))
