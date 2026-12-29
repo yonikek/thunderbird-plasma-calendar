@@ -1,0 +1,20 @@
+Thunderbird Calendar for KDE Plasma - prebuilt release
+
+Shows your Thunderbird calendars in the Plasma 6 Digital Clock.
+
+To install, run install.sh as your normal user: double-click it and choose
+"Execute", or run ./install.sh in a terminal. Run it again to update or to
+uninstall.
+
+Needed: Plasma 6, kdialog, Thunderbird (a distribution package or Flatpak),
+and an x86_64 system with Qt 6 and KDE Frameworks 6 at least as new as those
+of Debian 13. Flatpak Thunderbird also needs xdg-native-messaging-proxy.
+
+These binaries do not run on NixOS; use the project's Nix flake there.
+
+The Thunderbird add-on uses an Experiment API, which gives it unrestricted
+access to Thunderbird and your computer. Install it only if you trust where
+this archive came from.
+
+Licensed under GPL-2.0-or-later; see LICENSE. Source code and documentation:
+https://github.com/yonikek/thunderbird-plasma-calendar

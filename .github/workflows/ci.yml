@@ -32,6 +32,8 @@ jobs:
           for f in extension/*.js extension/*/*.js tests/*.cjs; do
             node --check "$f"
           done
+      - name: Lint the shell scripts
+        run: shellcheck installer/install.sh tools/make-release.sh
       - name: Validate JSON files
         run: |
           for f in extension/manifest.json extension/experiments/schema.json; do

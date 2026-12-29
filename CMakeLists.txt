@@ -165,6 +165,11 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(thunderbird-calendar-contract PROPERTIES TIMEOUT 60 LABELS extension)
 
+    # The release installer, with stand-ins for kdialog and the system tools.
+    add_test(NAME thunderbird-calendar-installer
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/installer.py)
+    set_tests_properties(thunderbird-calendar-installer PROPERTIES TIMEOUT 120 LABELS installer)
+
     # The XPI is built by the default target; this checks that it carries the
     # version from the VERSION file and the current extension sources.
     add_test(NAME thunderbird-calendar-xpi
