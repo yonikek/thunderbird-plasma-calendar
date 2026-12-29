@@ -1,0 +1,79 @@
+name: Release
+
+# Pushing a tag such as v1.2.3 builds the release archive and attaches it to a
+# draft release. Run by hand (workflow_dispatch), it only builds the archive,
+# which you can download from the run's page.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The binaries run on systems with the same or newer Qt, KDE Frameworks and
+  # glibc as the build system, so this is a stable distribution rather than a
+  # rolling one.
+  build:
+    name: Build the release archive (Debian 13)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 30
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake ninja-build extra-cmake-modules git python3 nodejs dbus \
+            qt6-base-dev qt6-declarative-dev libkf6coreaddons-dev libkf6declarative-dev libkf6config-dev
+      - uses: actions/checkout@v5
+
+      - name: Check that the tag matches VERSION
+        if: github.ref_type == 'tag'
+        run: |
+          if [ "$GITHUB_REF_NAME" != "v$(head -n 1 VERSION)" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match VERSION $(head -n 1 VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+      - name: Package
+        run: tools/make-release.sh dist
+
+      - name: Test the installer in the archive
+        run: python3 tests/installer.py --package dist/*.tar.gz
+
+      - uses: actions/upload-artifact@v7 # keep in step with download-artifact below
+        with:
+          name: release
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Draft the GitHub release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
+          --notes "Extract the archive and run install.sh. Needs x86_64, Plasma 6, kdialog and Thunderbird, with Qt and KDE Frameworks at least as new as Debian 13's. On NixOS use the flake instead."

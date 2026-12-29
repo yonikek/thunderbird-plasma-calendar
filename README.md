@@ -70,6 +70,16 @@ sudo apt install build-essential cmake ninja-build extra-cmake-modules python3 \
   libkf6coreaddons-dev libkf6declarative-dev libkf6config-dev
 ```
 
+## Install from a release
+
+Each [release](https://github.com/yonikek/thunderbird-plasma-calendar/releases) has a `.tar.gz` archive with the compiled components and a graphical installer. Extract it, then double-click `install.sh` and choose **Execute**, or run `./install.sh` in a terminal. Run it as your normal user.
+
+The installer asks whether to install the Plasma plugin and the native host for you or for all users, and which Thunderbird profile gets the extension. For Flatpak Thunderbird it checks for `xdg-native-messaging-proxy` and offers to make the two changes described under [Flatpak Thunderbird](#flatpak-thunderbird). Run it again to update or uninstall.
+
+- After installing the extension for the first time, start Thunderbird, quit it and start it again. Thunderbird loads an add-on that was copied into a profile only from its second start.
+- After installing for yourself only, log out and back in. The installer adds the plugin to Plasma's search path with a script in `~/.config/plasma-workspace/env/`.
+- It needs `kdialog`, x86_64, and Qt 6 and KDE Frameworks 6 at least as new as Debian 13's. The binaries do not run on NixOS; use the [flake](#nixos) there.
+
 ## Build and install
 
 ### Build from source
