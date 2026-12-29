@@ -38,6 +38,15 @@ cp "$work/installed/bin/thunderbird-calendar-native-host" \
     "$package/files/"
 cp -R "$work/installed/plugins" "$work/installed/qml" "$package/files/"
 install -m 755 "$root/installer/install.sh" "$package/install.sh"
+# A program that copies Qt's data into itself is refused by the loader on
+# distributions whose Qt forbids that (Arch Linux, for one), although it runs
+# where it was built.
+if find "$package/files" -type f \( -name '*.so' -o -name thunderbird-calendar-native-host \) \
+    -exec readelf -rW {} + | grep -E '_COPY .*@Qt' >&2; then
+    echo "The binaries above have copy relocations against Qt; pass -DCMAKE_CXX_FLAGS=-mno-direct-extern-access to this script." >&2
+    exit 1
+fi
+
 cp "$root/installer/INSTALL.txt" "$root/LICENSE" "$package/"
 
 # What the installer checks the target system against.

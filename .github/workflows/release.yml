@@ -45,8 +45,11 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
 
+      # Debian's Qt does not ask programs to avoid copy relocations, and a Qt
+      # that forbids them, as Arch Linux's does, refuses to run one that has
+      # them. So the release, unlike a normal build, passes the flag itself.
       - name: Package
-        run: tools/make-release.sh dist
+        run: tools/make-release.sh dist -DCMAKE_CXX_FLAGS=-mno-direct-extern-access
 
       - name: Test the installer in the archive
         run: python3 tests/installer.py --package dist/*.tar.gz
@@ -57,10 +60,44 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The archive is built on an old distribution and used on newer ones, whose
+  # Qt can be stricter. Run what it contains on a rolling one before releasing.
+  verify:
+    name: Run the archive on Arch Linux
+    needs: build
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 30
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            binutils gawk which python thunderbird qt6-base qt6-declarative kcoreaddons kdeclarative kconfig
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - name: Extract
+        run: |
+          mkdir package
+          tar -xzf dist/*.tar.gz -C package --strip-components=1
+      - name: Test the installer
+        run: python3 tests/installer.py --package dist/*.tar.gz
+      - name: Check that the plugin's libraries resolve
+        run: |
+          find package/files -name '*.so' -exec ldd -r {} + >ldd.log 2>&1
+          if grep -E 'not found|undefined symbol|error' ldd.log; then exit 1; fi
+      - name: Run the host and extension in Thunderbird
+        run: >
+          python3 tests/thunderbird-smoke.py --thunderbird /usr/bin/thunderbird
+          --host package/files/thunderbird-calendar-native-host
+          --xpi package/files/thunderbird-plasma-calendar.xpi
+
   publish:
     name: Draft the GitHub release
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
