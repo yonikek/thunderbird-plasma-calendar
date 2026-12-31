@@ -75,11 +75,13 @@ node tests/settings.cjs
 node tests/background-ack.cjs
 node tests/background-errors.cjs
 node tests/background-reconnect.cjs
+node tests/background-status.cjs
 node tests/native-message-limit.cjs
 node tests/options-page.cjs
+node tests/options-status.cjs
 ```
 
-They cover reconnecting after an unresponsive native host, settings clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries. `options-page.cjs` runs the real options page script and settings module against a minimal fake DOM built from the ids in `options.html`: it covers the stored values shown, the limits on both controls of each number, the length controls that follow the export and truncation switches, the slider and number field staying in step, clamping and status messages, saves kept in order, submitting, restoring defaults, the advanced section and storage failures. `background-errors.cjs` also checks that a snapshot the host refuses as above its cache limit is reported and not retried.
+They cover reconnecting after an unresponsive native host, settings clamping, event detail export/truncation, floating-time serialisation, observer coalescing, recurrence expansion limits, cross-calendar moves, snapshot/batch races, query concurrency and timeouts, direct-update delivery and acknowledgements, debug logging, payload limits, profile-lock recovery and bounded retries. `options-page.cjs` runs the real options page script and settings module against a minimal fake DOM built from the ids in `options.html`: it covers the stored values shown, the limits on both controls of each number, the length controls that follow the export and truncation switches, the slider and number field staying in step, clamping and status messages, saves kept in order, submitting, restoring defaults, the advanced section and storage failures. `background-errors.cjs` also checks that a snapshot the host refuses as above its cache limit is reported and not retried. `background-status.cjs` and `options-status.cjs` cover the connection state, last export and last error that the options page shows.
 
 ### Thunderbird smoke test
 

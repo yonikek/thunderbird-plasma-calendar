@@ -74,7 +74,7 @@ sudo apt install build-essential cmake ninja-build extra-cmake-modules python3 \
 
 Each [release](https://github.com/yonikek/thunderbird-plasma-calendar/releases) has a `.tar.gz` archive with the compiled components and a graphical installer. Extract it, then double-click `install.sh` and choose **Execute**, or run `./install.sh` in a terminal. Run it as your normal user.
 
-The installer asks whether to install the Plasma plugin and the native host for you or for all users, and which Thunderbird profile gets the extension. For Flatpak Thunderbird it checks for `xdg-native-messaging-proxy` and offers to make the two changes described under [Flatpak Thunderbird](#flatpak-thunderbird). Run it again to update or uninstall.
+The installer asks whether to install the Plasma plugin and the native host for you or for all users, and which Thunderbird profile gets the extension. For Flatpak Thunderbird it checks for `xdg-native-messaging-proxy` and offers to make the two changes described under [Flatpak Thunderbird](#flatpak-thunderbird). Run it again to update or uninstall: it shows the installed version, warns before installing an older one, and offers to remove a copy installed the other way (for you or for all users) and the extension from a profile you no longer use.
 
 - After installing for yourself only, log out and back in. The installer adds the plugin to Plasma's search path with a script in `~/.config/plasma-workspace/env/`.
 - It needs `kdialog`, x86_64, and Qt 6 and KDE Frameworks 6 at least as new as Debian 13's. The binaries do not run on NixOS; use the [flake](#nixos) there.
@@ -223,7 +223,7 @@ Right-click the Digital Clock and open **Configure Digital Clock → Calendar Ev
 
 - **Failed calendar refreshes:** **Show the last synchronised events** is enabled by default. Disable it to hide events from calendars currently marked stale. This changes display only; it does not delete cached events.
 - **Multi-day events:** **Show on every day of the event** is enabled by default. Disable it to list an event only on its first day; an event that began before the days shown then does not appear.
-- **Thunderbird calendars:** select which Thunderbird calendars are displayed. Newly discovered calendars are not automatically selected.
+- **Thunderbird calendars:** select which Thunderbird calendars are displayed. Calendars that appear later are shown too, until you change which calendars are selected and apply it; from then on a new one stays unticked until you select it.
 
 These settings are stored by Plasma, independently of Thunderbird's own calendar selection.
 
@@ -245,7 +245,8 @@ The cache is **not encrypted** and contains exported event data, including descr
 
 ## Troubleshooting
 
-- **No events:** enable **Enable debug logs**, inspect Thunderbird's Error Console, and check that `events.json` exists under `$XDG_CACHE_HOME/plasma-thunderbird-calendar/` (normally `~/.cache/`).
+- **No events:** first look at **Status** on the extension's options page in Thunderbird. It shows whether the native host is connected, when events were last exported and the last error. If it is connected and exporting, the problem is on the Plasma side; otherwise enable **Enable debug logs**, inspect Thunderbird's Error Console and check the host as below.
+- **The native host does not start:** its path is the `path` entry of `org.kde.plasma.thunderbird_calendar.json`, in `~/.mozilla/native-messaging-hosts/` or `/usr/lib/mozilla/native-messaging-hosts/`. Run that program in a terminal with `< /dev/null` after it, followed by `echo $?`. It should print `0` and nothing else. A message about a library or a symbol means that the binary does not suit your system: update to the latest release, or build from source.
 - **Payload too large:** native messaging is limited to 32 MiB per frame. Reduce the export window, disable description/location export or enable truncation. Both the extension and host enforce the limit. The cache file `events.json` has a limit of its own, 64 MiB; a snapshot above it is rejected with `SNAPSHOT_TOO_LARGE`, and the same remedies apply.
 - **No calendars in Plasma settings:** start Thunderbird, wait for an initial snapshot, then reopen the Calendar Events settings or select **Refresh list**.
 - **Another profile is active:** close the other Thunderbird instance completely. Only one profile per Unix user can own the native-host lock.
