@@ -45,7 +45,7 @@ for (const key of Object.keys(CalendarSettings.DEFAULTS)) {
   assert.match(optionsHtml, new RegExp(`id=["']${key}["']`), `options page is missing the ${key} control`);
 }
 assert.match(optionsHtml, /Locations are exported for future Plasma support, current version does not display them\./);
-assert.match(optionsHtml, /Truncate event details to keep snapshots small\. Each limit can be set independently up to 1000 characters\./);
+assert.match(optionsHtml, /Truncate long details to keep snapshots small\. Each limit can be set independently up to 1000 characters\./);
 assert.doesNotMatch(optionsHtml, /Enabled by default to keep snapshots small/);
 
 (async () => {

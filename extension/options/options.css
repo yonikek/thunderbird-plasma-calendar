@@ -9,7 +9,9 @@ body {
   max-width: 42em;
 }
 
-main {
+/* One gap between all parts of the page, inside the form and outside it. */
+main,
+form {
   display: grid;
   gap: 1em;
 }
@@ -54,6 +56,25 @@ p {
 
 .section-description {
   margin-bottom: 0.3em;
+}
+
+/* The status reads as one line; an error and its advice get lines of their own. */
+.status-section {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2em 0.8em;
+  padding-block: 0.6em;
+}
+
+.status-section h2 {
+  margin: 0;
+}
+
+.status-section .problem,
+.status-section .section-description {
+  flex-basis: 100%;
+  margin: 0;
 }
 
 .section-description.compact {
@@ -108,14 +129,11 @@ input[type="number"] {
 
 .advanced-toggle {
   justify-self: start;
-  margin-block: 0.35em;
 }
 
 .actions {
   display: flex;
   justify-content: flex-start;
-  margin-top: 0.45em;
-  margin-bottom: 0.2em;
 }
 
 #status {
