@@ -83,7 +83,8 @@ const browser = {
       connectedHost = host;
       return port;
     },
-    lastError: null
+    lastError: null,
+    onMessage: { addListener() {} }
   },
   storage: {
     onChanged: { addListener(listener) { localChangeListeners.push(listener); } }

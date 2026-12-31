@@ -39,6 +39,11 @@ p {
   color: GrayText;
 }
 
+.problem {
+  font-weight: bold;
+  overflow-wrap: anywhere;
+}
+
 .settings-section {
   border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
   border-radius: 0.65em;

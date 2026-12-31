@@ -13,6 +13,16 @@
       Changes are saved automatically and normally reach Plasma within a few seconds.
     </p>
 
+    <section class="settings-section" aria-labelledby="statusHeading">
+      <h2 id="statusHeading">Status</h2>
+      <p id="connectionStatus">Checking…</p>
+      <p id="exportStatus"></p>
+      <p id="problemStatus" class="problem" hidden></p>
+      <p id="statusHelp" class="section-description" hidden>
+        Check that the native host is installed and runs: see Troubleshooting in the project’s README.
+      </p>
+    </section>
+
     <form id="form">
       <section class="settings-section" aria-labelledby="mainSettingsHeading">
         <h2 id="mainSettingsHeading">Calendar range</h2>
@@ -134,5 +144,6 @@
   </main>
   <script src="../settings.js"></script>
   <script src="options.js"></script>
+  <script src="status.js"></script>
 </body>
 </html>

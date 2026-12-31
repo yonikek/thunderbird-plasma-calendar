@@ -274,6 +274,7 @@ add_custom_command(
         extension/options/options.html
         extension/options/options.css
         extension/options/options.js
+        extension/options/status.js
         extension/experiments/schema.json
         extension/experiments/implementation.js
         extension/icons/calendar.png
