@@ -35,7 +35,8 @@ const browser = {
         postMessage() { sent = true; }
       };
     },
-    lastError: null
+    lastError: null,
+    onMessage: { addListener() {} }
   },
   storage: { onChanged: { addListener() {} } },
   tbCalendarBridge: {
