@@ -25,8 +25,14 @@ for (const key of CalendarSettings.NUMERIC_KEYS) {
 function updateDependentControls() {
   const descriptionsEnabled = inputs.truncateDescriptions.checked && inputs.exportDescriptions.checked;
   const locationsEnabled = inputs.truncateLocations.checked && inputs.exportLocations.checked;
-  inputs.exportUndatedTasks.disabled = !inputs.exportTasks.checked;
-  inputs.exportCompletedTasks.disabled = !inputs.exportTasks.checked;
+  const tasks = inputs.exportTasks.checked;
+  inputs.exportUndatedTasks.disabled = !tasks;
+  inputs.exportCompletedTasks.disabled = !tasks;
+  // The description and location settings apply to exported tasks too.
+  const subject = tasks ? "event and task" : "event";
+  document.getElementById("detailsHeading").textContent = tasks ? "Event and task details" : "Event details";
+  document.getElementById("descriptionsSubject").textContent = subject;
+  document.getElementById("locationsSubject").textContent = subject;
   ranges.maxDescriptionChars.disabled = !descriptionsEnabled;
   inputs.maxDescriptionChars.disabled = !descriptionsEnabled;
   ranges.maxLocationChars.disabled = !locationsEnabled;

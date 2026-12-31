@@ -91,6 +91,53 @@ function settlePendingAcks(error) {
 }
 
 // Called when the browser reports that the host closed the connection.
+// What the options page shows about the link to Plasma. It lasts as long as
+// Thunderbird runs; nothing of it is stored.
+const hostStatus = { connection: "connecting", lastExport: null, problem: null };
+
+// source says what would show the problem to be over: see the callers of
+// clearProblem() and reportExport().
+function reportProblem(source, message) {
+  hostStatus.problem = { source, message: String(message), time: Date.now() };
+}
+
+function clearProblem(source) {
+  if (hostStatus.problem && hostStatus.problem.source === source) {
+    hostStatus.problem = null;
+  }
+}
+
+function setDisconnected(message) {
+  hostStatus.connection = "disconnected";
+  reportProblem("connection", message);
+}
+
+// The problem of a request that failed. A lost connection has already been
+// reported with a better reason than the failure of the requests it took down.
+function reportFailure(source, error) {
+  if (hostStatus.connection !== "connected" && hostStatus.problem
+      && hostStatus.problem.source === "connection") {
+    return;
+  }
+  reportProblem(source, error && error.code === "ACTIVE_PROFILE_LOCKED"
+    ? "Another Thunderbird profile is using the integration. Only one can at a time."
+    : error && error.message || error);
+}
+
+// The host has stored a full snapshot: whatever went wrong before is repaired,
+// except for calendars that still could not be read.
+function reportExport(snapshot) {
+  hostStatus.lastExport = Date.now();
+  // A calendar that is only waiting for a sync to finish is not retryable.
+  const unreadable = snapshot.calendars.filter(calendar => calendar.retryable === true);
+  if (unreadable.length === 0) {
+    hostStatus.problem = null;
+    return;
+  }
+  reportProblem("calendars", `Could not read ${unreadable.map(calendar => calendar.name).join(", ")}: ` +
+    (unreadable[0].error || "unknown error"));
+}
+
 function handleNativeDisconnect(port, reason) {
   // Ignore a late event from a port that was already abandoned or replaced, so
   // it cannot tear down the connection that superseded it.
@@ -98,6 +145,10 @@ function handleNativeDisconnect(port, reason) {
     return;
   }
   nativePort = null;
+  // A host that cannot start gives no reason at all.
+  setDisconnected(reason || (hostStatus.connection === "connected"
+    ? "The native host stopped."
+    : "The native host stopped without answering. It may not be able to run on this system."));
   settlePendingAcks(new Error(reason || "native host disconnected"));
   debugLog("warn", "native host disconnected:", reason || "connection closed");
   scheduleReconnect();
@@ -117,6 +168,7 @@ function abandonNativePort(port, error) {
   } catch (disconnectError) {
     debugLog("warn", "could not disconnect native host:", disconnectError);
   }
+  setDisconnected(error && error.message || error);
   settlePendingAcks(error);
   scheduleReconnect();
 }
@@ -282,8 +334,14 @@ async function flushItemChanges() {
     itemChangeRetryAttempts = 0;
     itemChangeRetriesExhausted = false;
     clearProfileLockBlocked();
+    hostStatus.lastExport = Date.now();
+    clearProblem("direct");
   } catch (error) {
     const code = error && error.code;
+    // Asking for a snapshot instead is part of the protocol, not a problem.
+    if (!FULL_SNAPSHOT_FALLBACK_CODES.has(code)) {
+      reportFailure("direct", error);
+    }
     const restoreFailedBatch = () => {
       for (const [key, change] of batchEntries) {
         if (!pendingItemChanges.has(key)) {
@@ -410,6 +468,7 @@ async function refreshCalendarCache() {
     const delivery = await sendSnapshotAndWait(snapshot);
     const acknowledged = performance.now();
     clearProfileLockBlocked();
+    reportExport(snapshot);
     snapshotRecoveryPending = false;
     // A successful authoritative snapshot repairs any earlier direct-update
     // error state, because it now represents the provider's current contents.
@@ -431,6 +490,7 @@ async function refreshCalendarCache() {
     if (requestedFullRefresh && !snapshotBuilt) {
       fullRefreshNext = true;
     }
+    reportFailure("snapshot", error);
     const code = error && error.code;
     if (code === "ACTIVE_PROFILE_LOCKED") {
       enterProfileLockBlocked(error);
@@ -667,6 +727,8 @@ function handleNativeMessage(message) {
 
   clearTimeout(pending.timer);
   pendingAcks.delete(requestId);
+  hostStatus.connection = "connected";
+  clearProblem("connection");
   if (message.ok === true) {
     reconnectDelayMs = RECONNECT_BASE_MS;
     pending.resolve({
@@ -690,6 +752,7 @@ function handleNativeMessage(message) {
 
 function connectNativeHost() {
   reconnectTimer = null;
+  hostStatus.connection = "connecting";
   try {
     const port = browser.runtime.connectNative(NATIVE_HOST);
     nativePort = port;
@@ -701,16 +764,26 @@ function connectNativeHost() {
       }
     });
     port.onDisconnect.addListener(() => {
-      const reason = browser.runtime.lastError && browser.runtime.lastError.message;
+      // Gecko puts the reason on the port; runtime.lastError stays empty.
+      const reason = port.error && port.error.message
+        || browser.runtime.lastError && browser.runtime.lastError.message;
       handleNativeDisconnect(port, reason);
     });
     refreshCalendarCache();
   } catch (error) {
     nativePort = null;
+    setDisconnected(error && error.message || error);
     debugLog("error", "could not connect to native host:", error);
     scheduleReconnect();
   }
 }
+
+browser.runtime.onMessage.addListener(message => {
+  if (message && message.type === "getStatus") {
+    return Promise.resolve({ ...hostStatus });
+  }
+  return undefined;
+});
 
 browser.tbCalendarBridge.onChanged.addListener(requestRefresh);
 browser.tbCalendarBridge.onItemChanges.addListener(queueItemChanges);

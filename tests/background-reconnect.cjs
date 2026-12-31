@@ -72,7 +72,7 @@ const settings = {
 
 const context = {
   browser: {
-    runtime: { connectNative() { return makePort(); }, lastError: null },
+    runtime: { connectNative() { return makePort(); }, lastError: null, onMessage: { addListener() {} } },
     storage: { onChanged: { addListener() {} } },
     tbCalendarBridge: {
       onChanged: { addListener() {} },

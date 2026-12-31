@@ -76,7 +76,8 @@ const browser = {
       assert.equal(name, "org.kde.plasma.thunderbird_calendar");
       return nativePort;
     },
-    lastError: null
+    lastError: null,
+    onMessage: { addListener() {} }
   },
   storage: {
     onChanged: { addListener(callback) { onStorageChanged = callback; } }

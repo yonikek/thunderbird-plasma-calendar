@@ -321,12 +321,97 @@ def system_install(world: World) -> None:
     require(not stale.exists(), "the user manifest still hides the system one")
     require(not (world.home / ".local/lib").exists(), "a system install put components in the home directory")
 
-    # Installing for one user on top of it is pointed out.
-    world.run(("menu", "is installed", "install"), SCOPE_USER,
-              ("warningcontinuecancel", "also installed for all users", None))
-
     world.run(("menu", "is installed", "uninstall"), ("yesno", "Remove", True))
     require(world.files() == set(), f"left after uninstalling: {world.files()}")
+
+
+AGAIN = ("menu", "is installed", "install")
+SYSTEM_PLUGIN = "system/usr/lib/qt6/plugins/plasmacalendarplugins/thunderbirdcalendar.so"
+USER_PLUGIN = "home/.local/lib/qt6/plugins/plasmacalendarplugins/thunderbirdcalendar.so"
+USER_MANIFEST = f"home/.mozilla/native-messaging-hosts/{HOST}.json"
+NO_RESTART = ("yesno", "Restart Plasma", None)
+
+
+def switching_between_the_scopes(world: World) -> None:
+    world.profile(".config/thunderbird", "p.default-release")
+    world.run(SCOPE_USER, chosen("0"), READY)
+
+    # To all users, keeping the own copy: it stays in use, manifest and all.
+    world.run(AGAIN, SCOPE_SYSTEM, ("yesno", "installed for you only", None), chosen("0"), READY, NO_RESTART)
+    require({USER_PLUGIN, USER_MANIFEST, SYSTEM_PLUGIN} <= world.files(), f"a kept copy was touched: {world.files()}")
+
+    # And removing it.
+    shown = world.run(AGAIN, SCOPE_SYSTEM, ("yesno", "installed for you only", True), chosen("0"), READY, NO_RESTART)
+    require(any("Removes the other copy" in entry[-1] for entry in shown if entry[0] == "yesno"),
+            f"the summary should say so: {shown}")
+    files = world.files()
+    require(SYSTEM_PLUGIN in files and not any(name.startswith("home/.local/lib") or "plasma-workspace" in name
+                                               or name == USER_MANIFEST for name in files),
+            f"the own copy was not removed: {files}")
+
+    # Back to the own copy, removing the one for all users.
+    world.run(AGAIN, SCOPE_USER, ("yesno", "installed for all users", True), chosen("0"), READY)
+    files = world.files()
+    require({USER_PLUGIN, USER_MANIFEST} <= files and not any(name.startswith("system/usr/") and "hunderbird" in name
+                                                              for name in files),
+            f"the copy for all users was not removed: {files}")
+    require(any(call[0] == "pkexec" and call[-1] == "--system-uninstall" for call in world.calls), "pkexec not used")
+
+
+def changing_the_profile(world: World) -> None:
+    old = world.profile(f".var/app/{FLATPAK}/.thunderbird", "flat.default")
+    (old / "user.js").write_text('user_pref("mail.example", 1);\n')
+    world.run(SCOPE_USER, chosen("0"), READY, ("yesno", "two changes", True))
+    new = world.profile(".config/thunderbird", "native.default-release")
+    holds = lambda profile: (profile / "extensions" / f"{EXTENSION}.xpi").exists()
+
+    question = ("yesno", "The extension is also in", None)
+    world.run(AGAIN, SCOPE_USER, chosen("0"), question, READY)
+    require(holds(old) and holds(new), "declining keeps the old profile as it was")
+    require(PREF in (old / "user.js").read_text(), "declining keeps its settings")
+
+    world.run(AGAIN, SCOPE_USER, chosen("0"), ("yesno", "The extension is also in", True), READY)
+    require(holds(new) and not holds(old), "the extension should only be in the chosen profile")
+    require((old / "user.js").read_text() == 'user_pref("mail.example", 1);\n',
+            f"the old profile keeps the Flatpak setting: {(old / 'user.js').read_text()}")
+    require(["flatpak", "override", "--user", f"--no-talk-name={PROXY}", FLATPAK] in world.calls,
+            "the permission the old profile needed was not withdrawn")
+
+
+def set_version(world: World, version: str) -> None:
+    info = world.package / "BUILD-INFO"
+    lines = [f"version={version}" if line.startswith("version=") else line for line in info.read_text().splitlines()]
+    info.write_text("\n".join(lines) + "\n")
+
+
+def versions_and_downgrades(world: World) -> None:
+    world.profile(".config/thunderbird", "p.default-release")
+    recorded = world.home / ".local/share/thunderbird-plasma-calendar/version"
+    set_version(world, "1.9.0")
+    shown = world.run(SCOPE_USER, chosen("0"), READY)
+    require("1.9.0" in shown[0][1] and "1.9.0 is installed" in shown[-1][-1], f"the version is not shown: {shown}")
+    require(recorded.read_text() == "1.9.0\n", "the version was not recorded")
+
+    # Versions compare as numbers, not as text.
+    set_version(world, "1.10.0")
+    shown = world.run(AGAIN, SCOPE_USER, chosen("0"), READY)
+    require("version 1.9.0 for you only" in shown[0][1] and "This archive holds version 1.10.0" in shown[0][1],
+            f"the menu should name both versions: {shown[0]}")
+    require(any("updates 1.9.0" in entry[-1] for entry in shown), f"not called an update: {shown}")
+
+    set_version(world, "1.2.0")
+    world.run(AGAIN, SCOPE_USER, ("warningcontinuecancel", "older version 1.2.0", None))
+    require(recorded.read_text() == "1.10.0\n", "cancelling the downgrade changed something")
+    world.run(AGAIN, SCOPE_USER, ("warningcontinuecancel", "older version 1.2.0", True), chosen("0"), READY)
+    require(recorded.read_text() == "1.2.0\n", "the downgrade was not made")
+
+    # A newer copy in the other place counts too.
+    set_version(world, "1.1.0")
+    world.run(AGAIN, SCOPE_SYSTEM, ("warningcontinuecancel", "Version 1.2.0 is installed", None))
+
+    # The first release recorded no version.
+    recorded.unlink()
+    shown = world.run(("menu", "version 0.9.1 for you only", None))
 
 
 def own_profile_folder_and_running_thunderbird(world: World) -> None:
@@ -391,6 +476,7 @@ def main() -> int:
     parser.add_argument("--package", type=Path, help="a release archive to test")
     options = parser.parse_args()
     tests = (user_install_and_uninstall, flatpak_profile, flatpak_with_proxy_and_declined_setup, system_install,
+             switching_between_the_scopes, changing_the_profile, versions_and_downgrades,
              own_profile_folder_and_running_thunderbird, unsuitable_systems, cancelling_changes_nothing)
     with tempfile.TemporaryDirectory(prefix="tb-calendar-installer-test-") as temporary:
         directory = Path(temporary)

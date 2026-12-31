@@ -13,6 +13,16 @@
       Changes are saved automatically and normally reach Plasma within a few seconds.
     </p>
 
+    <section class="settings-section status-section" aria-labelledby="statusHeading">
+      <h2 id="statusHeading">Status</h2>
+      <p id="connectionStatus">Checking…</p>
+      <p id="exportStatus"></p>
+      <p id="problemStatus" class="problem" hidden></p>
+      <p id="statusHelp" class="section-description" hidden>
+        Check that the native host is installed and runs: see Troubleshooting in the project’s README.
+      </p>
+    </section>
+
     <form id="form">
       <section class="settings-section" aria-labelledby="mainSettingsHeading">
         <h2 id="mainSettingsHeading">Calendar range</h2>
@@ -54,6 +64,9 @@
           <input type="checkbox" id="exportCompletedTasks">
           Include completed tasks
         </label>
+        <p class="section-description compact">
+          Descriptions and locations are exported for tasks as for events: see Advanced settings.
+        </p>
       </section>
 
       <button type="button" id="toggleAdvanced" class="advanced-toggle"
@@ -64,14 +77,14 @@
       <section id="advancedSettings" class="settings-section advanced" aria-labelledby="advancedSettingsHeading" hidden>
         <h2 id="advancedSettingsHeading">Advanced settings</h2>
 
-        <h3>Event details</h3>
+        <h3 id="detailsHeading">Event and task details</h3>
         <label class="check">
           <input type="checkbox" id="exportDescriptions">
-          Export event descriptions
+          <span>Export <span id="descriptionsSubject">event and task</span> descriptions</span>
         </label>
         <label class="check">
           <input type="checkbox" id="exportLocations">
-          Export event locations
+          <span>Export <span id="locationsSubject">event and task</span> locations</span>
         </label>
         <p class="section-description compact">
           Locations are exported for future Plasma support, current version does not display them.
@@ -85,7 +98,7 @@
           Truncate long locations
         </label>
         <p class="section-description compact">
-          Truncate event details to keep snapshots small. Each limit can be set independently up to 1000 characters.
+          Truncate long details to keep snapshots small. Each limit can be set independently up to 1000 characters.
         </p>
 
         <div class="setting">
@@ -134,5 +147,6 @@
   </main>
   <script src="../settings.js"></script>
   <script src="options.js"></script>
+  <script src="status.js"></script>
 </body>
 </html>

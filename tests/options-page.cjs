@@ -127,12 +127,19 @@ const type = async (page, key, text) => {
     assert.equal(page.el.exportUndatedTasks.checked, true);
     assert.equal(page.el.exportCompletedTasks.checked, false);
     assert.equal(page.el.exportCompletedTasks.disabled, false);
+    // The detail settings say that they cover tasks while tasks are exported.
+    assert.equal(page.el.detailsHeading.textContent, "Event and task details");
+    assert.equal(page.el.descriptionsSubject.textContent, "event and task");
+    assert.equal(page.el.locationsSubject.textContent, "event and task");
     page.el.exportTasks.checked = false;
     await page.el.exportTasks.fire("change");
     await settle();
     assert.equal(page.values.exportTasks, false, "switching tasks off is saved");
     assert.equal(page.el.exportUndatedTasks.disabled, true);
     assert.equal(page.el.exportCompletedTasks.disabled, true);
+    assert.equal(page.el.detailsHeading.textContent, "Event details");
+    assert.equal(page.el.descriptionsSubject.textContent, "event");
+    assert.equal(page.el.locationsSubject.textContent, "event");
     assert.equal(page.values.exportUndatedTasks, true, "the dependent choices are remembered");
   }
 
