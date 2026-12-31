@@ -57,7 +57,7 @@ set_scope() {
         HOST_DIR=$SYSROOT/usr/local/lib/$NAME
         PLUGIN_DIR=$(system_qt_dir plugins) || return 1
         QML_DIR=$(system_qt_dir qml) || return 1
-        STATE_DIR=$SYSROOT/usr/local/share/$NAME
+        STATE_DIR=$SYSTEM_STATE
         MANIFEST_DIRS=("$SYSROOT/usr/lib/mozilla/native-messaging-hosts")
         # Some distributions keep a separate lib64 tree and look there.
         if [[ -d $SYSROOT/usr/lib64/mozilla && ! $SYSROOT/usr/lib64 -ef $SYSROOT/usr/lib ]]; then
@@ -77,6 +77,39 @@ USER_CONFIG=${XDG_CONFIG_HOME:-${HOME:-}/.config}
 USER_STATE=${XDG_DATA_HOME:-${HOME:-}/.local/share}/$NAME
 ENV_FILE=$USER_CONFIG/plasma-workspace/env/$NAME.sh
 PROFILE_RECORD=$USER_STATE/profile-changes
+
+# ---------------------------------------------------------------- versions
+
+package_version() {
+    sed -n 's/^version=//p' "$SRC/BUILD-INFO"
+}
+
+# The version installed with the state directory $1, or nothing. The first
+# release did not record it.
+installed_version() {
+    [[ -f $1/installed-files ]] || return 0
+    if [[ -f $1/version ]]; then
+        cat -- "$1/version"
+    else
+        echo 0.9.1
+    fi
+}
+
+is_older() { # version, than
+    [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1) == "$1" ]]
+}
+
+SYSTEM_STATE=$SYSROOT/usr/local/share/$NAME
+
+# One line for each installed copy.
+installed_summary() {
+    local version
+    version=$(installed_version "$USER_STATE")
+    [[ -n $version ]] && echo "• version $version for you only"
+    version=$(installed_version "$SYSTEM_STATE")
+    [[ -n $version ]] && echo "• version $version for all users"
+    return 0
+}
 
 # ---------------------------------------------------------------- copying files
 # These run as root for a system-wide installation.
@@ -108,6 +141,8 @@ install_components() {
     while IFS= read -r -d '' relative; do
         put 644 "$FILES/qml/$relative" "$QML_DIR/$relative"
     done < <(cd -- "$FILES/qml" && find . -type f -printf '%P\0')
+    package_version >"$STATE_DIR/version"
+    echo "$STATE_DIR/version" >>"$RECORD"
     # A copy for installing into Thunderbird by hand.
     put 644 "$FILES/$XPI" "$STATE_DIR/$XPI"
     for directory in "${MANIFEST_DIRS[@]}"; do
@@ -354,6 +389,22 @@ In Thunderbird, Help → Troubleshooting Information → Profile Folder → Open
     esac
 }
 
+# Profiles other than $PROFILE that have the extension, one per line.
+other_profiles_with_extension() {
+    {
+        if ((${#PROFILE_DIRS[@]})); then
+            printf '%s\n' "${PROFILE_DIRS[@]}"
+        fi
+        if [[ -f $PROFILE_RECORD ]]; then
+            sed -n "s|^xpi\t\(.*\)/extensions/[^/]*$|\1|p" "$PROFILE_RECORD"
+        fi
+    } | sort -u | while IFS= read -r directory; do
+        if [[ -f $directory/extensions/$EXTENSION_ID.xpi && ! $directory -ef $PROFILE ]]; then
+            echo "$directory"
+        fi
+    done
+}
+
 has_flatpak_thunderbird() {
     local id
     for id in "${FLATPAK_IDS[@]}"; do
@@ -375,6 +426,38 @@ record_profile_change() {
     mkdir -p -- "$USER_STATE"
     local line="$1"$'\t'"$2"
     grep -Fxqs -- "$line" "$PROFILE_RECORD" || echo "$line" >>"$PROFILE_RECORD"
+}
+
+forget_profile_change() { # kind, value
+    [[ -f $PROFILE_RECORD ]] || return 0
+    local kept
+    kept=$(grep -Fxv -- "$1"$'\t'"$2" "$PROFILE_RECORD" || true)
+    if [[ -n $kept ]]; then
+        printf '%s\n' "$kept" >"$PROFILE_RECORD"
+    else
+        rm -f -- "$PROFILE_RECORD"
+    fi
+}
+
+# Takes the extension, and what was set up for it, out of a profile.
+remove_from_profile() { # profile directory, application ID of the new profile
+    rm -f -- "$1/extensions/$EXTENSION_ID.xpi"
+    forget_profile_change xpi "$1/extensions/$EXTENSION_ID.xpi"
+    if grep -Fxqs -- "userjs"$'\t'"$1/user.js" "$PROFILE_RECORD"; then
+        remove_preference "$1/user.js"
+        forget_profile_change userjs "$1/user.js"
+    fi
+    # The Flatpak permission is shared by all profiles of an application.
+    local id
+    id=$(flatpak_id_of "$1")
+    if [[ -n $id && $id != "$2" ]] && grep -Fxqs -- "override"$'\t'"$id" "$PROFILE_RECORD"; then
+        withdraw_permission "$id"
+        forget_profile_change override "$id"
+    fi
+}
+
+withdraw_permission() { # application ID
+    command -v flatpak >/dev/null && flatpak override --user "--no-talk-name=$PROXY_NAME" "$1" || true
 }
 
 # Lets Flatpak Thunderbird reach the proxy. $1 is its application ID.
@@ -435,9 +518,10 @@ restart_plasma() {
 }
 
 install_flow() {
-    local scope profile_text flatpak_id=
+    local scope profile_text flatpak_id="" version
     check_system
-    scope=$(dialog --radiolist "Install the Plasma plugin and the native host for:" \
+    version=$(package_version)
+    scope=$(dialog --radiolist "Install version $version of the Plasma plugin and the native host for:" \
         user "Me only (in my home folder)" on \
         system "All users (needs an administrator password)" off) || cancelled
     if ! set_scope "$scope"; then
@@ -447,30 +531,82 @@ install_flow() {
         fail "/usr is read-only on this system. Install for yourself only."
     fi
 
-    local other=$SYSROOT/usr/local/share/$NAME other_text="for all users"
+    local own=$USER_STATE other=$SYSTEM_STATE own_version other_version
     if [[ $SCOPE == system ]]; then
-        other=$USER_STATE other_text="for you only"
+        own=$SYSTEM_STATE other=$USER_STATE
     fi
-    if [[ -f $other/installed-files ]]; then
-        proceed_anyway "It is also installed $other_text, and Plasma may load either copy. Uninstalling first avoids that.
+    own_version=$(installed_version "$own")
+    other_version=$(installed_version "$other")
+    local newest=$own_version
+    if [[ -n $other_version ]] && { [[ -z $newest ]] || is_older "$newest" "$other_version"; }; then
+        newest=$other_version
+    fi
+    if [[ -n $newest ]] && is_older "$version" "$newest"; then
+        proceed_anyway "Version $newest is installed, and this archive holds the older version $version.
 
-Continue anyway?" || cancelled
+Install the older version anyway?" || cancelled
+    fi
+
+    # A copy in the other place would compete with the new one.
+    local remove_other="" other_line=""
+    if [[ -n $other_version ]]; then
+        local question
+        if [[ $SCOPE == system ]]; then
+            question="Version $other_version is also installed for you only, and that copy takes priority over one for all users. If you keep it, you go on using it.
+
+Remove your own copy?"
+        else
+            question="Version $other_version is also installed for all users. Yours takes priority for you; other users go on using that one.
+
+Remove the copy for all users? This needs an administrator password."
+        fi
+        if confirm "$question"; then
+            remove_other=yes
+            other_line="Removes the other copy (version $other_version)."
+        else
+            other_line="Keeps the other copy (version $other_version)."
+        fi
     fi
 
     choose_profile
+    local others=() old_profile_line=
     if [[ -n $PROFILE ]]; then
         flatpak_id=$(flatpak_id_of "$PROFILE")
         profile_text=$PROFILE
+        mapfile -t others < <(other_profiles_with_extension)
+        if ((${#others[@]})); then
+            if confirm "The extension is also in:
+
+$(printf '• %s\n' "${others[@]}")
+
+Only one profile can use it at a time. Remove it from there?"; then
+                old_profile_line="Removes the extension from $(printf '%s ' "${others[@]}")"
+            else
+                others=()
+            fi
+        fi
     else
         profile_text="not installed by this program"
     fi
     if { [[ -n $flatpak_id ]] || { [[ -z $PROFILE ]] && has_flatpak_thunderbird; }; } && ! proxy_available; then
         warn_no_proxy
     fi
+    local change="new installation"
+    if [[ -n $own_version ]]; then
+        if [[ $own_version == "$version" ]]; then
+            change="reinstalls the same version"
+        elif is_older "$own_version" "$version"; then
+            change="updates $own_version"
+        else
+            change="replaces the newer $own_version"
+        fi
+    fi
     confirm "Ready to install.
 
+Version: $version ($change)
 Plugin and native host: $([[ $SCOPE == user ]] && echo "for you only" || echo "for all users")
 Extension: $profile_text
+${other_line:+$'\n'$other_line}${old_profile_line:+$'\n'$old_profile_line}
 
 Continue?" || cancelled
     if [[ -n $PROFILE ]]; then wait_for_thunderbird_to_close; fi
@@ -478,14 +614,29 @@ Continue?" || cancelled
     NOTES=
     if [[ $SCOPE == system ]]; then
         as_root --system-install || fail "The system-wide installation did not complete."
-        # A manifest of your own would take precedence over the system one.
-        rm -f -- "$HOME/.mozilla/native-messaging-hosts/$HOST_NAME.json"
+        if [[ -n $remove_other ]]; then
+            (set_scope user && remove_components)
+            rm -f -- "$ENV_FILE"
+        fi
+        # A manifest of your own would take precedence over the system one,
+        # which is only wanted if you are keeping your own copy.
+        if [[ -n $remove_other || -z $other_version ]]; then
+            rm -f -- "$HOME/.mozilla/native-messaging-hosts/$HOST_NAME.json"
+        fi
     else
         install_components
         write_environment_file
+        if [[ -n $remove_other ]] && ! as_root --system-uninstall; then
+            NOTES+="
+The copy for all users could not be removed."
+        fi
     fi
     if [[ -n $PROFILE ]]; then
         install_extension
+        local old
+        for old in "${others[@]}"; do
+            remove_from_profile "$old" "$flatpak_id"
+        done
         if [[ -n $flatpak_id ]]; then set_up_flatpak "$flatpak_id"; fi
     else
         NOTES+="
@@ -494,11 +645,11 @@ To add the extension: in Thunderbird open Add-ons and Themes, choose Install Add
 
     local next="Start Thunderbird, then enable Thunderbird Calendar under Configure Digital Clock → Calendar Events."
     if [[ $SCOPE == user && :${QT_PLUGIN_PATH:-}: != *:"$PLUGIN_DIR":* ]]; then
-        message "Installed.
+        message "Version $version is installed.
 
 Log out and back in, so that Plasma finds the plugin. $next$NOTES"
     else
-        message "Installed.
+        message "Version $version is installed.
 
 $next$NOTES"
         restart_plasma
@@ -523,10 +674,7 @@ uninstall_flow() {
             case $kind in
             xpi) rm -f -- "$value" ;;
             userjs) remove_preference "$value" ;;
-            override)
-                command -v flatpak >/dev/null \
-                    && flatpak override --user "--no-talk-name=$PROXY_NAME" "$value" || true
-                ;;
+            override) withdraw_permission "$value" ;;
             esac
         done <"$PROFILE_RECORD"
         rm -f -- "$PROFILE_RECORD"
@@ -572,8 +720,12 @@ fi
 [[ -d $FILES ]] || fail "The files folder is missing. Extract the whole archive and run install.sh from it."
 
 if is_installed; then
-    action=$(dialog --menu "Thunderbird Calendar is installed." \
-        install "Install again or update" uninstall "Uninstall") || cancelled
+    action=$(dialog --menu "Thunderbird Calendar is installed:
+
+$(installed_summary)
+
+This archive holds version $(package_version)." \
+        install "Install version $(package_version)" uninstall "Uninstall") || cancelled
 else
     action=install
 fi
