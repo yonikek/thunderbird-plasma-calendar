@@ -33,7 +33,6 @@ function updateDependentControls() {
   document.getElementById("detailsHeading").textContent = tasks ? "Event and task details" : "Event details";
   document.getElementById("descriptionsSubject").textContent = subject;
   document.getElementById("locationsSubject").textContent = subject;
-  document.getElementById("taskDetailsNote").hidden = !tasks;
   ranges.maxDescriptionChars.disabled = !descriptionsEnabled;
   inputs.maxDescriptionChars.disabled = !descriptionsEnabled;
   ranges.maxLocationChars.disabled = !locationsEnabled;

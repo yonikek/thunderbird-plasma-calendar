@@ -131,7 +131,6 @@ const type = async (page, key, text) => {
     assert.equal(page.el.detailsHeading.textContent, "Event and task details");
     assert.equal(page.el.descriptionsSubject.textContent, "event and task");
     assert.equal(page.el.locationsSubject.textContent, "event and task");
-    assert.equal(page.el.taskDetailsNote.hidden, false);
     page.el.exportTasks.checked = false;
     await page.el.exportTasks.fire("change");
     await settle();
@@ -141,7 +140,6 @@ const type = async (page, key, text) => {
     assert.equal(page.el.detailsHeading.textContent, "Event details");
     assert.equal(page.el.descriptionsSubject.textContent, "event");
     assert.equal(page.el.locationsSubject.textContent, "event");
-    assert.equal(page.el.taskDetailsNote.hidden, true);
     assert.equal(page.values.exportUndatedTasks, true, "the dependent choices are remembered");
   }
 
