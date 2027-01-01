@@ -152,6 +152,24 @@ def main() -> int:
                     state = "is still on disk" if item["uid"] in gone else "was lost"
                     raise SystemExit(f"{when}, {options}: {item['uid']} {state}")
 
+    # So do cancelled and declined events once they are hidden.
+    flagged = [event("a:plain:", ()), {**event("a:cancelled:", ()), "cancelled": True},
+               {**event("a:declined:", ()), "declined": True}, task("a:task:", cancelled=True)]
+    shown = {**everything, "cancelled": True, "declined": True}
+    for hidden, gone in (("cancelled", {"a:cancelled:", "a:task:"}), ("declined", {"a:declined:"})):
+        options = {**shown, hidden: False}
+        late = {"type": "eventChanges", "changes": [
+            {"operation": "modify", "calendarId": "a", "event": item} for item in flagged]}
+        for when, messages in (
+                ("an unreadable calendar", [with_tasks(flagged, shown), with_tasks([], options, **stale)]),
+                ("late changes", [with_tasks(flagged, shown),
+                                  with_tasks([i for i in flagged if i["uid"] not in gone], options), late])):
+            stored = run(sys.argv[1], messages)
+            for item in flagged:
+                if (item["uid"] in stored) == (item["uid"] in gone):
+                    state = "is still on disk" if item["uid"] in gone else "was lost"
+                    raise SystemExit(f"{when}, hiding {hidden}: {item['uid']} {state}")
+
     # A shorter length limit reaches the same events. The limit counts UTF-16
     # units, never splits a surrogate pair and drops space before the ellipsis.
     def limited(limit: int, fields: dict, **calendar) -> dict:

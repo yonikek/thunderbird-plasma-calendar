@@ -275,6 +275,20 @@ var tbCalendarBridge = (() => {
     }
   }
 
+  // Whether the user has answered an invitation with No, by the same test that
+  // Thunderbird uses to leave out reminders for declined meetings.
+  function isDeclinedByUser(item) {
+    try {
+      const calendar = item.calendar;
+      return calendar instanceof Ci.calISchedulingSupport
+        && calendar.isInvitation(item)
+        && calendar.getInvitedAttendee(item)?.participationStatus === "DECLINED";
+    } catch (error) {
+      debugError("could not read the reply to an invitation:", error);
+      return false;
+    }
+  }
+
   function serializeItem(item, calendarId, calendarColor, options, recurrence) {
     const isTodo = typeof item.isTodo === "function"
       ? item.isTodo()
@@ -292,6 +306,13 @@ var tbCalendarBridge = (() => {
           || (taskState.completed && !options.includeCompletedTasks)) {
         return null;
       }
+    }
+    // Like the task settings, filtered here so that cancelling or declining
+    // removes an item at once, and the reverse brings it back.
+    const cancelled = item.status === "CANCELLED";
+    const declined = !isTodo && isDeclinedByUser(item);
+    if ((cancelled && options.hideCancelled) || (declined && options.hideDeclined)) {
+      return null;
     }
     const { start, end } = itemDateTimes(item, isTodo);
     if (!start || !end) {
@@ -325,7 +346,10 @@ var tbCalendarBridge = (() => {
       allDay: Boolean(start.isDate),
       kind: isTodo ? "todo" : "event",
       color: itemColor || calendarColor,
-      ...taskState
+      ...taskState,
+      // For the native host, as with the task state.
+      ...(cancelled ? { cancelled } : {}),
+      ...(declined ? { declined } : {})
     };
   }
 
@@ -358,6 +382,8 @@ var tbCalendarBridge = (() => {
       options.includeLocations ? 1 : 0,
       options.truncateDescriptions ? 1 : 0,
       options.truncateLocations ? 1 : 0,
+      options.hideCancelled ? 1 : 0,
+      options.hideDeclined ? 1 : 0,
       options.includeTasks ? 1 : 0,
       options.includeUndatedTasks ? 1 : 0,
       options.includeCompletedTasks ? 1 : 0,
@@ -965,6 +991,8 @@ var tbCalendarBridge = (() => {
               includeLocations: Boolean(options && options.includeLocations === true),
               truncateDescriptions: !options || options.truncateDescriptions !== false,
               truncateLocations: Boolean(options && options.truncateLocations === true),
+              hideCancelled: !options || options.hideCancelled !== false,
+              hideDeclined: !options || options.hideDeclined !== false,
               includeTasks: !options || options.includeTasks !== false,
               includeUndatedTasks: !options || options.includeUndatedTasks !== false,
               includeCompletedTasks: Boolean(options && options.includeCompletedTasks === true),

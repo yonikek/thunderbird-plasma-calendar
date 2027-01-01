@@ -440,6 +440,8 @@ async function refreshCalendarCache() {
       includeLocations: settings.exportLocations,
       truncateDescriptions: settings.truncateDescriptions,
       truncateLocations: settings.truncateLocations,
+      hideCancelled: settings.hideCancelled,
+      hideDeclined: settings.hideDeclined,
       includeTasks: settings.exportTasks,
       includeUndatedTasks: settings.exportUndatedTasks,
       includeCompletedTasks: settings.exportCompletedTasks,
@@ -454,6 +456,8 @@ async function refreshCalendarCache() {
     snapshot.exportOptions = {
       descriptions: settings.exportDescriptions,
       locations: settings.exportLocations,
+      cancelled: !settings.hideCancelled,
+      declined: !settings.hideDeclined,
       tasks: settings.exportTasks,
       undatedTasks: settings.exportUndatedTasks,
       completedTasks: settings.exportCompletedTasks,

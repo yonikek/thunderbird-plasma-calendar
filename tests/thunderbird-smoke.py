@@ -485,6 +485,71 @@ def scenarios(smoke: Smoke, directory: Path) -> None:
     smoke.expect_details("whole descriptions again", details, full)
     smoke.set_options(truncateDescriptions=True, maxDescriptionChars=300)
 
+    print("cancelled events and declined meetings")
+    meetings = "Smoke meetings"
+    smoke.create_calendar(meetings)
+    # Replies are recognised by the address of the identity the calendar uses,
+    # which has to belong to a mail account.
+    smoke.tb.run("""
+        const { MailServices } = ChromeUtils.importESModule("resource:///modules/MailServices.sys.mjs");
+        const account = MailServices.accounts.createAccount();
+        account.incomingServer = MailServices.accounts.createIncomingServer("me", "example.invalid", "imap");
+        const identity = MailServices.accounts.createIdentity();
+        identity.email = "me@example.com";
+        account.addIdentity(identity);
+        calendarNamed(args[0]).setProperty("imip.identity.key", identity.key);
+    """, meetings)
+    smoke.settle()
+
+    def invitation(uid: str, title: str, reply: str, offset: int) -> str:
+        return timed(uid, title, offset, "ORGANIZER:mailto:boss@example.com",
+                     f"ATTENDEE;PARTSTAT={reply}:mailto:me@example.com")
+
+    smoke.add(meetings, timed("plan", "Planning", 0))
+    smoke.add(meetings, timed("off", "Called off", 1, "STATUS:CANCELLED"))
+    smoke.add(meetings, invitation("yes", "Accepted", "ACCEPTED", 2))
+    smoke.add(meetings, invitation("no", "Declined", "DECLINED", 3))
+    smoke.add(meetings, invitation("maybe", "Unanswered", "NEEDS-ACTION", 4))
+    usual = {"Planning", "Accepted", "Unanswered"}
+    smoke.expect_set("cancelled and declined items are hidden", meetings, usual)
+    smoke.settle()
+
+    cancel = """const changed = item.clone(); changed.status = args[2]; await calendar.modifyItem(changed, item);"""
+    smoke.change(meetings, "plan", cancel, "CANCELLED")
+    smoke.expect_set("a meeting that is cancelled goes", meetings, usual - {"Planning"})
+    smoke.change(meetings, "plan", cancel, "CONFIRMED")
+    smoke.expect_set("and returns when it is on again", meetings, usual)
+
+    answer = """
+        const changed = item.clone();
+        const attendee = changed.getAttendeeById("mailto:me@example.com").clone();
+        changed.removeAttendee(attendee);
+        attendee.participationStatus = args[2];
+        changed.addAttendee(attendee);
+        await calendar.modifyItem(changed, item);
+    """
+    smoke.change(meetings, "yes", answer, "DECLINED")
+    smoke.expect_set("declining a meeting hides it", meetings, usual - {"Accepted"})
+    smoke.change(meetings, "yes", answer, "TENTATIVE")
+    smoke.expect_set("answering maybe shows it again", meetings, usual)
+
+    smoke.add(meetings, timed("weekly", "Weekly", 6, "RRULE:FREQ=DAILY;COUNT=3"))
+    smoke.wait_for("the series", lambda: (smoke.titles(meetings) or []).count("Weekly") == 3)
+    smoke.change(meetings, "weekly", """
+        const occurrence = item.recurrenceInfo.getOccurrenceFor(cal.createDateTime(args[2]));
+        const changed = occurrence.clone(); changed.status = "CANCELLED"; await calendar.modifyItem(changed, occurrence);
+    """, stamp(7, 10))
+    smoke.wait_for("one cancelled occurrence to go", lambda: (smoke.titles(meetings) or []).count("Weekly") == 2)
+    smoke.change(meetings, "weekly", "await calendar.deleteItem(item);")
+    smoke.expect_set("the series is gone", meetings, usual)
+
+    smoke.set_options(hideCancelled=False)
+    smoke.expect_set("cancelled events switched on", meetings, usual | {"Called off"})
+    smoke.set_options(hideDeclined=False)
+    smoke.expect_set("declined meetings switched on", meetings, usual | {"Called off", "Declined"})
+    smoke.set_options(hideCancelled=True, hideDeclined=True)
+    smoke.expect_set("both hidden again", meetings, usual)
+
     print("disabled and removed calendars lose their events")
     smoke.tb.run("calendarNamed('Smoke home').setProperty('disabled', true);")
     smoke.expect_titles("the disabled calendar", HOME, [])

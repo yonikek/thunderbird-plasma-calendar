@@ -143,6 +143,18 @@ const type = async (page, key, text) => {
     assert.equal(page.values.exportUndatedTasks, true, "the dependent choices are remembered");
   }
 
+  // Cancelled and declined items are hidden unless switched off.
+  {
+    const page = await openPage();
+    assert.equal(page.el.hideCancelled.checked, true);
+    assert.equal(page.el.hideDeclined.checked, true);
+    page.el.hideDeclined.checked = false;
+    await page.el.hideDeclined.fire("change");
+    await settle();
+    assert.equal(page.values.hideDeclined, false, "showing declined meetings is saved");
+    assert.equal(page.el.hideCancelled.checked, true, "the other choice is separate");
+  }
+
   // Stored values are shown; missing and invalid ones fall back to the defaults.
   {
     const page = await openPage({ lookBehindDays: 30, exportLocations: true, maxDescriptionChars: 99999, queryTimeoutSeconds: "abc" });

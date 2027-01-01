@@ -85,7 +85,7 @@ They cover reconnecting after an unresponsive native host, settings clamping, ev
 
 ### Thunderbird smoke test
 
-The mock tests cannot notice that Thunderbird's calendar interfaces or observer behaviour have changed. `tests/thunderbird-smoke.py` installs the built XPI into a throwaway profile of a real, headless Thunderbird, edits calendars through Marionette (the automation protocol built into Thunderbird) and checks what the real native host stores. It covers direct additions, edits and deletions, all-day events, tasks and the task settings, switching descriptions and locations off and on, length limits, recurring series with an edited and a deleted occurrence, batches, an `.ics` calendar whose file changes, and disabled and removed calendars. It fails if the extension logs an error.
+The mock tests cannot notice that Thunderbird's calendar interfaces or observer behaviour have changed. `tests/thunderbird-smoke.py` installs the built XPI into a throwaway profile of a real, headless Thunderbird, edits calendars through Marionette (the automation protocol built into Thunderbird) and checks what the real native host stores. It covers direct additions, edits and deletions, all-day events, tasks and the task settings, cancelled events and declined meetings, switching descriptions and locations off and on, length limits, recurring series with an edited and a deleted occurrence, batches, an `.ics` calendar whose file changes, and disabled and removed calendars. It fails if the extension logs an error.
 
 It runs under a temporary `HOME`, needs no display or D-Bus session, uses no network, and takes about a minute. It needs Python and a Thunderbird that is not sandboxed (a distribution or nixpkgs package, not Flatpak or Snap):
 

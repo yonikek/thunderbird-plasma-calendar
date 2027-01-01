@@ -141,7 +141,7 @@ const context = {
     },
     generateQI: () => () => ({}),
   },
-  Ci: { calICalendar: {
+  Ci: { calISchedulingSupport: function SchedulingSupport() {}, calICalendar: {
     ITEM_FILTER_TYPE_EVENT: 1,
     ITEM_FILTER_TYPE_TODO: 2,
     ITEM_FILTER_CLASS_OCCURRENCES: 4,
@@ -509,6 +509,41 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
     expect(await observed({ includeUndatedTasks: false }, () => observers.calendar.onAddItem(undated)),
       [], 'without undated tasks');
     expect(await observed({ includeTasks: false }, all), [], 'without tasks');
+
+    // Cancelled items and declined invitations, and observed changes to them.
+    const scheduling = Object.assign(Object.create(context.Ci.calISchedulingSupport.prototype), other, {
+      isInvitation: item => item.reply !== undefined,
+      getInvitedAttendee: item => ({ participationStatus: item.reply })
+    });
+    const meeting = (id, extra) => Object.assign(itemOf(other, id), extra);
+    const invited = (id, reply) => meeting(id, { calendar: scheduling, reply });
+    const plain = meeting('p');
+    const cancelled = meeting('p', { status: 'CANCELLED' });
+    const accepted = invited('m', 'ACCEPTED');
+    const declined = invited('m', 'DECLINED');
+    const flags = async (settings, act) => {
+      await api.getSnapshot(start, end, { ...taskOptions, ...settings });
+      directChanges.length = 0;
+      act();
+      return directChanges.splice(0).flat().map(value => [value.operation, value.event.uid.split(':')[1],
+        value.event.cancelled ? 'cancelled' : '', value.event.declined ? 'declined' : ''].filter(Boolean).join(' '));
+    };
+    const changes = () => {
+      observers.calendar.onModifyItem(cancelled, plain);
+      observers.calendar.onModifyItem(plain, cancelled);
+      observers.calendar.onModifyItem(declined, accepted);
+      observers.calendar.onModifyItem(accepted, declined);
+      observers.calendar.onAddItem(todo('t', { status: 'CANCELLED' }));
+    };
+    expect(await flags({}, changes), ['remove p', 'add p', 'remove m', 'add m'],
+      'hidden by default, and back once reinstated or accepted');
+    expect(await flags({ hideCancelled: false }, changes),
+      ['modify p cancelled', 'modify p', 'remove m', 'add m', 'add t cancelled'], 'showing cancelled items');
+    expect(await flags({ hideDeclined: false }, changes),
+      ['remove p', 'add p', 'modify m declined', 'modify m'], 'showing declined meetings');
+    // A calendar without scheduling support has no replies to go by.
+    expect(await flags({}, () => observers.calendar.onAddItem(meeting('q', { reply: 'DECLINED' }))),
+      ['add q'], 'a calendar that cannot tell');
 
     // Leave the counters as the checks below expect them.
     fallbackRefreshes = 0;
