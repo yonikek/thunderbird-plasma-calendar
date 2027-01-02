@@ -46,6 +46,14 @@
                 "type": "boolean",
                 "optional": true
               },
+              "hideCancelled": {
+                "type": "boolean",
+                "optional": true
+              },
+              "hideDeclined": {
+                "type": "boolean",
+                "optional": true
+              },
               "includeTasks": {
                 "type": "boolean",
                 "optional": true
@@ -136,6 +144,14 @@
                     },
                     "color": {
                       "type": "string"
+                    },
+                    "cancelled": {
+                      "type": "boolean",
+                      "optional": true
+                    },
+                    "declined": {
+                      "type": "boolean",
+                      "optional": true
                     },
                     "completed": {
                       "type": "boolean",

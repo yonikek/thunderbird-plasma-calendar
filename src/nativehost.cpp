@@ -816,16 +816,21 @@ bool cacheFilesIntact(const QString &cachePath, const QString &journalPath)
     return QFile::exists(cachePath) && (!journalReady || QFile::exists(journalPath));
 }
 
-// Whether the extension says that it no longer exports this event at all: tasks,
-// or tasks of one sort, have been switched off.
+// Whether the extension says that it no longer exports this event at all:
+// cancelled or declined ones are hidden, or tasks, or tasks of one sort, have
+// been switched off.
 bool isExcluded(const QJsonObject &event, const QJsonObject &exportOptions)
 {
-    if (event.value(QStringLiteral("kind")).toString() != QStringLiteral("todo")) {
-        return false;
-    }
     const auto exported = [&exportOptions](const char *key) {
         return exportOptions.value(QLatin1String(key)).toBool(true);
     };
+    if ((!exported("cancelled") && event.value(QStringLiteral("cancelled")).toBool())
+        || (!exported("declined") && event.value(QStringLiteral("declined")).toBool())) {
+        return true;
+    }
+    if (event.value(QStringLiteral("kind")).toString() != QStringLiteral("todo")) {
+        return false;
+    }
     return !exported("tasks")
         || (!exported("undatedTasks") && event.value(QStringLiteral("undated")).toBool())
         || (!exported("completedTasks") && event.value(QStringLiteral("completed")).toBool());

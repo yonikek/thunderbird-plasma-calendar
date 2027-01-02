@@ -20,6 +20,8 @@ const settings = {
   lookAheadDays: 360,
   exportDescriptions: true,
   exportLocations: false,
+  hideCancelled: true,
+  hideDeclined: false,
   exportTasks: true,
   exportUndatedTasks: true,
   exportCompletedTasks: false,
@@ -154,7 +156,7 @@ vm.runInContext(
   assert.equal(connectedHost, "org.kde.plasma.thunderbird_calendar");
   assert.ok(initialSnapshotMessage, "background script sent an initial snapshot");
   assert.equal(initialSnapshotMessage.type, "snapshot");
-  assert.deepEqual({ ...initialSnapshotMessage.snapshot.exportOptions }, { descriptions: true, locations: false, tasks: true, undatedTasks: true, completedTasks: false,
+  assert.deepEqual({ ...initialSnapshotMessage.snapshot.exportOptions }, { descriptions: true, locations: false, cancelled: false, declined: true, tasks: true, undatedTasks: true, completedTasks: false,
       maxDescriptionChars: 300, maxLocationChars: 0 },
     "the snapshot tells the host what may be exported");
   assert.equal(initialSnapshotMessage.debugLogs, true, "debug preference is passed to the native host");

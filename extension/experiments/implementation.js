@@ -275,6 +275,34 @@ var tbCalendarBridge = (() => {
     }
   }
 
+  // Whether the user has answered a meeting with No, following what the
+  // Attendance menu of Thunderbird changes: the user's attendee entry for an
+  // invitation, or the organizer entry for a meeting the user organized.
+  function isDeclinedByUser(item) {
+    try {
+      const calendar = item.calendar;
+      if (!(calendar instanceof Ci.calISchedulingSupport)) {
+        return false;
+      }
+      if (calendar.isInvitation(item)) {
+        return calendar.getInvitedAttendee(item)?.participationStatus === "DECLINED";
+      }
+      // The address that this calendar acts for.
+      const userId = calendar.getProperty("organizerId")?.toLowerCase();
+      if (!userId || item.organizer?.id?.toLowerCase() !== userId) {
+        return false;
+      }
+      // Some services also list the organizer among the attendees, and record
+      // the reply there.
+      return item.organizer.participationStatus === "DECLINED"
+        || item.getAttendees().some(attendee => attendee.id.toLowerCase() === userId
+          && attendee.participationStatus === "DECLINED");
+    } catch (error) {
+      debugError("could not read the reply to a meeting:", error);
+      return false;
+    }
+  }
+
   function serializeItem(item, calendarId, calendarColor, options, recurrence) {
     const isTodo = typeof item.isTodo === "function"
       ? item.isTodo()
@@ -292,6 +320,13 @@ var tbCalendarBridge = (() => {
           || (taskState.completed && !options.includeCompletedTasks)) {
         return null;
       }
+    }
+    // Like the task settings, filtered here so that cancelling or declining
+    // removes an item at once, and the reverse brings it back.
+    const cancelled = item.status === "CANCELLED";
+    const declined = !isTodo && isDeclinedByUser(item);
+    if ((cancelled && options.hideCancelled) || (declined && options.hideDeclined)) {
+      return null;
     }
     const { start, end } = itemDateTimes(item, isTodo);
     if (!start || !end) {
@@ -325,7 +360,10 @@ var tbCalendarBridge = (() => {
       allDay: Boolean(start.isDate),
       kind: isTodo ? "todo" : "event",
       color: itemColor || calendarColor,
-      ...taskState
+      ...taskState,
+      // For the native host, as with the task state.
+      ...(cancelled ? { cancelled } : {}),
+      ...(declined ? { declined } : {})
     };
   }
 
@@ -358,6 +396,8 @@ var tbCalendarBridge = (() => {
       options.includeLocations ? 1 : 0,
       options.truncateDescriptions ? 1 : 0,
       options.truncateLocations ? 1 : 0,
+      options.hideCancelled ? 1 : 0,
+      options.hideDeclined ? 1 : 0,
       options.includeTasks ? 1 : 0,
       options.includeUndatedTasks ? 1 : 0,
       options.includeCompletedTasks ? 1 : 0,
@@ -965,6 +1005,8 @@ var tbCalendarBridge = (() => {
               includeLocations: Boolean(options && options.includeLocations === true),
               truncateDescriptions: !options || options.truncateDescriptions !== false,
               truncateLocations: Boolean(options && options.truncateLocations === true),
+              hideCancelled: !options || options.hideCancelled !== false,
+              hideDeclined: !options || options.hideDeclined !== false,
               includeTasks: !options || options.includeTasks !== false,
               includeUndatedTasks: !options || options.includeUndatedTasks !== false,
               includeCompletedTasks: Boolean(options && options.includeCompletedTasks === true),
