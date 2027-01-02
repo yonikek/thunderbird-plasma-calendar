@@ -545,6 +545,23 @@ const api = new ApiClass().getAPI({}).tbCalendarBridge;
     expect(await flags({}, () => observers.calendar.onAddItem(meeting('q', { reply: 'DECLINED' }))),
       ['add q'], 'a calendar that cannot tell');
 
+    // A meeting the user organized: Thunderbird records the reply on the
+    // organizer, or some services on the organizer's attendee entry.
+    const mine = Object.assign(Object.create(scheduling), {
+      isInvitation: () => false,
+      getProperty: name => name === 'organizerId' ? 'mailto:Me@example.com' : other.getProperty(name)
+    });
+    const organized = (id, organizer, attendees = []) =>
+      meeting(id, { calendar: mine, organizer, getAttendees: () => attendees });
+    const me = status => ({ id: 'mailto:me@example.com', participationStatus: status });
+    const someone = status => ({ id: 'mailto:them@example.com', participationStatus: status });
+    expect(await flags({}, () => {
+      observers.calendar.onAddItem(organized('declined-by-me', me('DECLINED')));
+      observers.calendar.onAddItem(organized('declined-as-attendee', me(undefined), [me('DECLINED')]));
+      observers.calendar.onAddItem(organized('going', me('ACCEPTED'), [someone('DECLINED')]));
+      observers.calendar.onAddItem(organized('theirs', someone('DECLINED')));
+    }), ['add going', 'add theirs'], "one's own reply counts, not that of others");
+
     // Leave the counters as the checks below expect them.
     fallbackRefreshes = 0;
   }

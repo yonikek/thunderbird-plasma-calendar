@@ -520,18 +520,31 @@ def scenarios(smoke: Smoke, directory: Path) -> None:
     smoke.change(meetings, "plan", cancel, "CONFIRMED")
     smoke.expect_set("and returns when it is on again", meetings, usual)
 
-    answer = """
-        const changed = item.clone();
-        const attendee = changed.getAttendeeById("mailto:me@example.com").clone();
-        changed.removeAttendee(attendee);
-        attendee.participationStatus = args[2];
-        changed.addAttendee(attendee);
-        await calendar.modifyItem(changed, item);
-    """
-    smoke.change(meetings, "yes", answer, "DECLINED")
+    # What the right-click Attendance menu runs. It records the reply in a
+    # different place for an invitation than for a meeting of one's own, so the
+    # test must not write the reply itself.
+    def answer(item_id: str, reply: str) -> None:
+        smoke.change(meetings, item_id, """
+            const window = Services.wm.getMostRecentWindow("mail:3pane");
+            const choice = { respvalue: args[2], respmode: "NONE", scope: "this-occurrence" };
+            window.setContextPartstat(
+                { getAttribute: name => choice[name], hasAttribute: name => name in choice }, [item]);
+        """, reply)
+
+    answer("yes", "DECLINED")
     smoke.expect_set("declining a meeting hides it", meetings, usual - {"Accepted"})
-    smoke.change(meetings, "yes", answer, "TENTATIVE")
+    answer("yes", "TENTATIVE")
     smoke.expect_set("answering maybe shows it again", meetings, usual)
+
+    smoke.add(meetings, timed("own", "My own", 5, "ORGANIZER:mailto:me@example.com",
+                              "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:colleague@example.com"))
+    smoke.expect_set("a meeting one organized", meetings, usual | {"My own"})
+    answer("own", "DECLINED")
+    smoke.expect_set("declining one's own meeting hides it", meetings, usual)
+    answer("own", "ACCEPTED")
+    smoke.expect_set("and accepting it again shows it", meetings, usual | {"My own"})
+    smoke.change(meetings, "own", "await calendar.deleteItem(item);")
+    smoke.expect_set("the own meeting is gone", meetings, usual)
 
     smoke.add(meetings, timed("weekly", "Weekly", 6, "RRULE:FREQ=DAILY;COUNT=3"))
     smoke.wait_for("the series", lambda: (smoke.titles(meetings) or []).count("Weekly") == 3)

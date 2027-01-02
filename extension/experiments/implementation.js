@@ -275,16 +275,30 @@ var tbCalendarBridge = (() => {
     }
   }
 
-  // Whether the user has answered an invitation with No, by the same test that
-  // Thunderbird uses to leave out reminders for declined meetings.
+  // Whether the user has answered a meeting with No, following what the
+  // Attendance menu of Thunderbird changes: the user's attendee entry for an
+  // invitation, or the organizer entry for a meeting the user organized.
   function isDeclinedByUser(item) {
     try {
       const calendar = item.calendar;
-      return calendar instanceof Ci.calISchedulingSupport
-        && calendar.isInvitation(item)
-        && calendar.getInvitedAttendee(item)?.participationStatus === "DECLINED";
+      if (!(calendar instanceof Ci.calISchedulingSupport)) {
+        return false;
+      }
+      if (calendar.isInvitation(item)) {
+        return calendar.getInvitedAttendee(item)?.participationStatus === "DECLINED";
+      }
+      // The address that this calendar acts for.
+      const userId = calendar.getProperty("organizerId")?.toLowerCase();
+      if (!userId || item.organizer?.id?.toLowerCase() !== userId) {
+        return false;
+      }
+      // Some services also list the organizer among the attendees, and record
+      // the reply there.
+      return item.organizer.participationStatus === "DECLINED"
+        || item.getAttendees().some(attendee => attendee.id.toLowerCase() === userId
+          && attendee.participationStatus === "DECLINED");
     } catch (error) {
-      debugError("could not read the reply to an invitation:", error);
+      debugError("could not read the reply to a meeting:", error);
       return false;
     }
   }
